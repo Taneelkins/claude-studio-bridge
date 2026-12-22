@@ -15,7 +15,13 @@ import path from "node:path";
 import readline from "node:readline";
 
 const dir = process.env.STUDIO_BRIDGE_HOME || path.join(os.homedir(), ".claude-studio-bridge");
-const file = path.join(dir, "config.json");
+const flag = process.argv.findIndex((a) => a === "--group" || a === "--user");
+const owner = flag > 0 ? { type: process.argv[flag].slice(2), id: Number(process.argv[flag + 1]) } : undefined;
+if (owner && !Number.isInteger(owner.id)) {
+  console.log("Give the id, for example: --group 123456");
+  process.exit(1);
+}
+const file = path.join(dir, owner ? `config.${owner.type}-${owner.id}.json` : "config.json");
 let cfg = {};
 try {
   cfg = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -67,7 +73,7 @@ if (probe && (probe.status === 401 || probe.status === 403)) {
 
 cfg.apiKey = key;
 
-const who = await ask(
+const who = owner ? "" : await ask(
   "Default owner when no place is linked — 'user <id>' or 'group <id>' (Enter to skip; uploads normally go to the linked place's owner): ",
 );
 const m = /^(user|group)\s+(\d+)$/i.exec(who);
