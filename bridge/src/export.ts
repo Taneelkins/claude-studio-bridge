@@ -16,7 +16,7 @@ import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
-import { loadConfig } from "./store.js";
+import { apiKeyFor } from "./store.js";
 import type { StudioCtx } from "./assets.js";
 
 const LUAU = fileURLToPath(new URL("../luau/export.luau", import.meta.url));
@@ -190,9 +190,7 @@ export async function exportToBlender(args: ExportArgs, ctx: StudioCtx): Promise
   for (const n of nodes) {
     for (const t of [n.texture, n.surface?.colorMap]) if (t) texIds.add(t);
   }
-  const cfg = loadConfig() as { apiKey?: string; keys?: Record<string, string> };
-  const owner = `${first.creator.type === "Group" ? "group" : "user"}:${first.creator.id}`;
-  const apiKey = cfg.keys?.[owner] ?? cfg.apiKey;
+  const apiKey = apiKeyFor({ type: first.creator.type === "Group" ? "group" : "user", id: first.creator.id });
   let cloudNote = apiKey ? "" : "no Open Cloud key set";
 
   const viaOpenCloud = async (id: string): Promise<Buffer> => {

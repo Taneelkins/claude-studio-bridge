@@ -55,6 +55,14 @@ export function loadConfig(): BridgeConfig {
   return cfg;
 }
 
+export function apiKeyFor(creator?: Creator): string | undefined {
+  if (creator && !process.env.ROBLOX_API_KEY) {
+    const own = readJson<BridgeConfig>(`config.${creator.type}-${creator.id}.json`, {}).apiKey;
+    if (own) return own;
+  }
+  return loadConfig().apiKey;
+}
+
 // ---------- chat <-> studio bindings ----------
 
 export interface Binding {
