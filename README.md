@@ -236,12 +236,12 @@ Anything not covered? `run_code` is the escape hatch — Claude can do it in raw
   (or toggle the plugin button off/on).
 - Changed `bridge/src/**`? Run `cd bridge && npm run build`, then restart Claude Code.
 - Changed the plugin and want other devices to get it? Rebuild the shipped artifact:
-  `rojo build plugin/default.project.json -o release/TaruTools.rbxm`, then commit it.
+  `python scripts/build-rbxmx.py` (no Rojo needed), then commit `release/TaruTools.rbxmx`.
 
 ## Transfer to another machine
 
 The code is on GitHub; only the per-device glue (paths, plugin folder, auto-start) needs
-setting up. The plugin ships **prebuilt** in `release/TaruTools.rbxm`, so the target
+setting up. The plugin ships **prebuilt** in `release/TaruTools.rbxmx`, so the target
 device doesn't need Rojo — only Node.js.
 
 ### Windows
@@ -262,7 +262,8 @@ open Studio.
 ```bash
 git clone https://github.com/Taneelkins/claude-studio-bridge
 cd claude-studio-bridge/bridge && npm install && npm run build && cd ..
-cp release/TaruTools.rbxm ~/Documents/Roblox/Plugins/
+rm -f ~/Documents/Roblox/Plugins/TaruTools.rbxm   # the old name; both would load twice
+cp release/TaruTools.rbxmx ~/Documents/Roblox/Plugins/
 node scripts/register-mcp.mjs     # registers MCP with this device's node + paths
 ./scripts/install-daemon.sh       # always-on daemon (LaunchAgent)
 ```

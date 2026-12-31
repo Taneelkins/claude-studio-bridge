@@ -5,8 +5,8 @@ bridge/dist/
 
 # Build artifacts
 *.rbxm
-!release/TaruTools.rbxm
 *.rbxmx
+!release/TaruTools.rbxmx
 *.rbxl
 *.rbxlx
 plugin/sourcemap.json

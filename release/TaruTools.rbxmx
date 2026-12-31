@@ -1,0 +1,4962 @@
+<roblox version="4">
+<Item class="Folder" referent="46"><Properties><string name="Name">TaruTools</string></Properties><Item class="ModuleScript" referent="1"><Properties><string name="Name">AssetUtil</string><ProtectedString name="Source"><![CDATA[--!strict
+-- Shared helpers for the asset tools: who owns a new asset, and base64 decoding
+-- for pixel payloads sent by the bridge.
+
+local StudioService = game:GetService("StudioService")
+
+local AssetUtil = {}
+
+-- Owner for assets created from Studio: explicit args > the place's owner
+-- (so group games get group assets) > the logged-in Studio user.
+function AssetUtil.creatorParams(args: any): (number, Enum.AssetCreatorType)
+	if args.creator_type and args.creator_id then
+		return tonumber(args.creator_id) :: number,
+			if args.creator_type == "group" then Enum.AssetCreatorType.Group else Enum.AssetCreatorType.User
+	end
+	if game.PlaceId ~= 0 and game.CreatorId ~= 0 then
+		return game.CreatorId,
+			if game.CreatorType == Enum.CreatorType.Group
+				then Enum.AssetCreatorType.Group
+				else Enum.AssetCreatorType.User
+	end
+	return StudioService:GetUserId(), Enum.AssetCreatorType.User
+end
+
+local DECODE = table.create(256, -1)
+do
+	local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	for i = 1, #alphabet do
+		DECODE[string.byte(alphabet, i) + 1] = i - 1
+	end
+end
+
+function AssetUtil.base64ToBuffer(s: string): buffer
+	local len = #s
+	while len > 0 and string.byte(s, len) == 61 do -- strip "=" padding
+		len -= 1
+	end
+	local out = buffer.create(len * 3 // 4)
+	local o = 0
+	local acc, bits = 0, 0
+	for i = 1, len do
+		local v = DECODE[string.byte(s, i) + 1]
+		if v >= 0 then
+			acc = bit32.bor(bit32.lshift(acc, 6), v)
+			bits += 6
+			if bits >= 8 then
+				bits -= 8
+				buffer.writeu8(out, o, bit32.band(bit32.rshift(acc, bits), 0xFF))
+				o += 1
+				acc = bit32.band(acc, bit32.lshift(1, bits) - 1)
+			end
+		end
+	end
+	return out
+end
+
+-- Pulls a numeric id out of "rbxassetid://123" / "http://www.roblox.com/asset/?id=123".
+function AssetUtil.idFromContent(content: string?): number?
+	if type(content) ~= "string" then
+		return nil
+	end
+	local id = string.match(content, "(%d+)%s*$")
+	return if id then tonumber(id) else nil
+end
+
+return AssetUtil
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="2"><Properties><string name="Name">Config</string><ProtectedString name="Source"><![CDATA[--!strict
+-- Connection settings for the Claude bridge.
+-- "localhost", not 127.0.0.1: Roblox HttpService now refuses literal private/reserved
+-- IPs ("Request to private/reserved IP addresses is not allowed", 2026-12-21).
+
+return {
+	VERSION = "2.0.3",
+	URL = "http://localhost:44755",
+	REQUEST_ENDPOINT = "/request",
+	RESPONSE_ENDPOINT = "/response",
+	STUDIOS_ENDPOINT = "/studios",
+
+	-- Seconds to wait before retrying after the bridge is unreachable.
+	POLL_BACKOFF = 1,
+	-- Print a help hint only after this many consecutive failures (~seconds).
+	-- High enough that the brief reconnect after a playtest doesn't trigger it.
+	HINT_AFTER_FAILURES = 20,
+}
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="3"><Properties><string name="Name">Dispatcher</string><ProtectedString name="Source"><![CDATA[--!strict
+-- Maps tool names to their handlers and routes a call. Tool names match the MCP
+-- tool names defined in bridge/src/tools.ts.
+
+local Tools = script.Parent.Tools
+
+local handlers: { [string]: (any) -> string } = {
+	get_tree = require(Tools.GetTree),
+	get_properties = require(Tools.GetProperties),
+	search_instances = require(Tools.SearchInstances),
+	get_script_source = require(Tools.GetScriptSource),
+	set_script_source = require(Tools.SetScriptSource),
+	create_instance = require(Tools.CreateInstance),
+	delete_instance = require(Tools.DeleteInstance),
+	set_properties = require(Tools.SetProperties),
+	run_code = require(Tools.RunCode),
+	get_console_output = require(Tools.GetConsoleOutput),
+	run_in_play_mode = require(Tools.RunInPlayMode),
+	play_control = require(Tools.PlayControl),
+	edit_script = require(Tools.EditScript),
+	search_scripts = require(Tools.SearchScripts),
+	get_selection = require(Tools.GetSelection),
+	set_selection = require(Tools.SetSelection),
+	undo = require(Tools.UndoRedo).undo,
+	redo = require(Tools.UndoRedo).redo,
+	insert_asset = require(Tools.InsertAsset),
+	get_asset_info = require(Tools.GetAssetInfo),
+	resolve_image_id = require(Tools.ResolveImageId),
+	publish_model = require(Tools.PublishModel),
+	create_image_asset = require(Tools.CreateImageAsset),
+}
+
+-- Tools not wrapped in an undo recording: read-only queries, plus play-mode
+-- tools (which manage their own session, not the edit DataModel).
+local SKIP_RECORDING: { [string]: boolean } = {
+	get_tree = true,
+	get_properties = true,
+	search_instances = true,
+	get_script_source = true,
+	get_console_output = true,
+	run_in_play_mode = true,
+	play_control = true,
+	search_scripts = true,
+	get_selection = true,
+	set_selection = true,
+	-- undo/redo drive the history themselves; a recording around them would break it.
+	undo = true,
+	redo = true,
+	get_asset_info = true,
+	resolve_image_id = true,
+	publish_model = true,
+	create_image_asset = true,
+}
+
+local Dispatcher = {}
+
+function Dispatcher.skipRecording(toolName: string): boolean
+	return SKIP_RECORDING[toolName] == true
+end
+
+function Dispatcher.dispatch(toolName: string, args: any): string
+	local handler = handlers[toolName]
+	if not handler then
+		error("Unknown tool: " .. tostring(toolName))
+	end
+	return handler(args or {})
+end
+
+return Dispatcher
+]]></ProtectedString></Properties></Item>
+<Item class="Script" referent="4"><Properties><string name="Name">Main</string><ProtectedString name="Source"><![CDATA[-- Claude Bridge — Studio plugin entry point.
+-- Thin: wires the toolbar toggle and the transport loop to the dispatcher,
+-- wrapping every mutating tool call in a single undoable recording.
+
+local ChangeHistoryService = game:GetService("ChangeHistoryService")
+local RunService = game:GetService("RunService")
+
+local PluginRef = require(script.Parent.PluginRef)
+local Transport = require(script.Parent.Transport)
+local Dispatcher = require(script.Parent.Dispatcher)
+local PlayMode = require(script.Parent.PlayMode)
+
+-- Expose the plugin object for cross-DataModel settings (used by play mode).
+PluginRef.plugin = plugin
+
+-- Only the edit-mode instance owns the bridge connection. In a play/run
+-- DataModel this instance just watches (on the server) for a stop signal sent
+-- from edit mode, so play_control mode=stop can end the session.
+--
+-- A "Server Only" test loads its plugins a moment BEFORE it starts running, so
+-- IsRunning() alone says "edit" there. That made the test's own copy connect to
+-- the bridge, delete the test runner and never watch for the stop signal: a test
+-- nobody could end (2026-12-24). loadstring only works for plugins in edit mode.
+local function isEditCopy(): boolean
+	if RunService:IsRunning() or not RunService:IsEdit() then
+		return false
+	end
+	return (pcall(function()
+		return (loadstring :: any)("return 1")
+	end))
+end
+
+if not isEditCopy() then
+	if RunService:IsServer() then
+		task.spawn(PlayMode.monitorForStop)
+	end
+	return
+end
+
+-- Second safety: look again after the copy has had time to start running.
+task.delay(4, function()
+	if RunService:IsRunning() then
+		task.spawn(PlayMode.monitorForStop)
+	elseif isEditCopy() then
+		pcall(PlayMode.cleanup)
+	end
+end)
+
+local DISABLED_SETTING = "ClaudeBridgeDisabled"
+
+local function handleMessage(message: Transport.Message): (boolean, string)
+	local args = message.args
+	if type(args) ~= "table" then
+		return false, "Invalid message: 'args' must be a table"
+	end
+
+	local toolName = next(args)
+	if type(toolName) ~= "string" then
+		return false, "Invalid message: no tool name"
+	end
+	local toolArgs = args[toolName]
+
+	if Dispatcher.skipRecording(toolName) then
+		local ok, result = pcall(Dispatcher.dispatch, toolName, toolArgs)
+		return ok, ok and tostring(result or "") or tostring(result)
+	end
+
+	-- Mutating call: wrap so the user can undo it in one step.
+	local recording = ChangeHistoryService:TryBeginRecording("ClaudeBridge: " .. toolName)
+	local ok, result = pcall(Dispatcher.dispatch, toolName, toolArgs)
+	if recording then
+		ChangeHistoryService:FinishRecording(
+			recording,
+			if ok then Enum.FinishRecordingOperation.Commit else Enum.FinishRecordingOperation.Cancel
+		)
+	end
+
+	return ok, ok and tostring(result or "") or tostring(result)
+end
+
+local toolbar = plugin:CreateToolbar("Taru Tools")
+local button = toolbar:CreateButton(
+	"Claude Bridge",
+	"Toggle the connection to Claude Code",
+	"rbxasset://textures/ui/GuiImagePlaceholder.png"
+)
+button.ClickableWhenViewportHidden = true
+
+local connection: Transport.Connection? = nil
+
+local function setConnected(on: boolean)
+	if on and not connection then
+		connection = Transport.start(handleMessage)
+		print("[Claude Bridge] Connected. Claude Code can now read and edit this place.")
+	elseif not on and connection then
+		connection.stop()
+		connection = nil
+		print("[Claude Bridge] Disconnected.")
+	end
+	button:SetActive(connection ~= nil)
+	plugin:SetSetting(DISABLED_SETTING, connection == nil)
+end
+
+button.Click:Connect(function()
+	setConnected(connection == nil)
+end)
+
+-- Auto-connect on load unless the user previously turned it off.
+if not plugin:GetSetting(DISABLED_SETTING) then
+	setConnected(true)
+end
+
+plugin.Unloading:Connect(function()
+	if connection then
+		connection.stop()
+		connection = nil
+	end
+end)
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="5"><Properties><string name="Name">PlayMode</string><ProtectedString name="Source"><![CDATA[--!strict
+-- Playtest control via StudioTestService.
+--
+-- The trick that makes this work across DataModels: ExecutePlayModeAsync /
+-- ExecuteRunModeAsync are called from EDIT mode and YIELD for the whole play
+-- session, returning whatever in-game code passes to StudioTestService:EndTest.
+-- So run_in_play_mode injects a server Script that runs the test, captures logs,
+-- and calls EndTest({...}); that payload comes back here to return to Claude.
+--
+-- Stopping a manually-started session is also cross-DataModel: edit mode flips a
+-- plugin setting; the play-mode plugin instance (running monitorForStop) sees it
+-- and calls EndTest.
+
+local HttpService = game:GetService("HttpService")
+local RunService = game:GetService("RunService")
+local ServerScriptService = game:GetService("ServerScriptService")
+local StudioTestService = game:GetService("StudioTestService")
+
+local Config = require(script.Parent.Config)
+local PluginRef = require(script.Parent.PluginRef)
+local StudioInfo = require(script.Parent.StudioInfo)
+local Transport = require(script.Parent.Transport)
+
+local PlayMode = {}
+
+local TEST_SCRIPT_NAME = "ClaudeBridgeTestRunner"
+local STOP_FLAG = "ClaudeBridge_StopPlaySignal"
+-- Written once when a test starts: when, and which edit window started it.
+local STARTED_KEY = "ClaudeBridge_StartedByClaude"
+-- If that edit window stops answering while its test runs, nobody can end the test
+-- any more: it ends itself. The test asks the bridge, which sees every window poll.
+-- Never use SetSetting as a sign of life: each call saves to disk and froze the
+-- picture for 12 to 18 ms, every 10 s, in every speed test (2026-12-30).
+local ASK_EVERY = 10
+local SILENT_FOR = 120
+
+-- True while a session this plugin started is open (edit mode only).
+local active = false
+
+-- Builds the in-game runner. `code` is concatenated as raw text between literal
+-- chunks (not embedded inside a string literal), so it can contain any chars.
+local function buildRunnerSource(code: string, timeout: number): string
+	return [==[
+local StudioTestService = game:GetService("StudioTestService")
+local LogService = game:GetService("LogService")
+local RunService = game:GetService("RunService")
+if not RunService:IsRunning() then return end
+
+local MAX_LOGS = 500
+local logs = {}
+local truncated = false
+local LEVEL = {
+	[Enum.MessageType.MessageOutput] = "output",
+	[Enum.MessageType.MessageInfo] = "info",
+	[Enum.MessageType.MessageWarning] = "warning",
+	[Enum.MessageType.MessageError] = "error",
+}
+local conn = LogService.MessageOut:Connect(function(message, messageType)
+	if #logs < MAX_LOGS then
+		table.insert(logs, { level = LEVEL[messageType] or "output", message = message })
+	else
+		truncated = true
+	end
+end)
+
+local startClock = os.clock()
+local finished = false
+local userOk = nil
+local userResult = nil
+local timedOut = false
+
+local function finish()
+	if finished then return end
+	finished = true
+	task.wait(0.05) -- let trailing logs flush
+	if conn then conn:Disconnect() end
+	local errors = {}
+	for _, l in ipairs(logs) do
+		if l.level == "error" then table.insert(errors, l.message) end
+	end
+	StudioTestService:EndTest({
+		success = (userOk == true) and (#errors == 0),
+		ranWithoutError = userOk == true,
+		returned = if userOk then tostring(userResult) else nil,
+		errorMessage = if userOk == false then tostring(userResult) else nil,
+		logs = logs,
+		logsTruncated = truncated,
+		errors = errors,
+		errorCount = #errors,
+		durationSeconds = os.clock() - startClock,
+		timedOut = timedOut,
+	})
+end
+
+task.spawn(function()
+	task.wait(]==] .. tostring(timeout) .. [==[)
+	timedOut = true
+	finish()
+end)
+
+-- the play window closed or disconnected: end the test, or Studio keeps waiting on it and refuses new ones
+task.spawn(function()
+	local Players = game:GetService("Players")
+	local hadPlayer = false
+	while not finished do
+		local n = #Players:GetPlayers()
+		if n > 0 then hadPlayer = true elseif hadPlayer then
+			task.wait(2)
+			if #Players:GetPlayers() == 0 and not finished then
+				timedOut = true
+				finish()
+			end
+		end
+		task.wait(0.5)
+	end
+end)
+
+task.spawn(function()
+	userOk, userResult = pcall(function()
+]==] .. code .. [==[
+	end)
+	finish()
+end)
+]==]
+end
+
+local function removeTestScript()
+	local existing = ServerScriptService:FindFirstChild(TEST_SCRIPT_NAME)
+	if existing then
+		existing:Destroy()
+	end
+end
+
+-- a runner left behind when the bridge dropped mid-test: clear it when the plugin starts in edit mode
+function PlayMode.cleanup()
+	if not active then
+		removeTestScript()
+	end
+end
+
+-- Runs `code` in a fresh play session, returning the captured result as JSON.
+function PlayMode.runScript(code: string, timeout: number, mode: string): string
+	local source = buildRunnerSource(code, timeout)
+
+	-- Validate the fully-assembled script up front. If it can't compile, the
+	-- in-game runner would never call EndTest and the play call would hang.
+	if loadstring then
+		local okCompile, compileErr = loadstring(source)
+		if not okCompile then
+			error("Test code produced an invalid script: " .. tostring(compileErr))
+		end
+	end
+
+	removeTestScript()
+	local runner = Instance.new("Script")
+	runner.Name = TEST_SCRIPT_NAME
+	local sourceOk, sourceErr = pcall(function()
+		(runner :: any).Source = source
+	end)
+	if not sourceOk then
+		runner:Destroy()
+		error("Could not write the test runner (grant script-modification permission?): " .. tostring(sourceErr))
+	end
+	runner.Parent = ServerScriptService
+
+	-- The runner ends the test itself. If it can't, send the stop signal too.
+	active = true
+	local done = false
+	task.delay(timeout + 15, function()
+		if not done then
+			PlayMode.signalStop()
+		end
+	end)
+
+	local ok, result = pcall(function()
+		if mode == "run_server" then
+			return StudioTestService:ExecuteRunModeAsync({})
+		else
+			return StudioTestService:ExecutePlayModeAsync({})
+		end
+	end)
+
+	done = true
+	active = false
+	removeTestScript()
+
+	if not ok then
+		if string.find(tostring(result), "previous one is still in progress", 1, true) then
+			error("Studio still has an old test session open. Press Stop (the red square) if one is showing; if none is, a session died without ending and Studio needs a restart.")
+		end
+		error("Failed to run in play mode: " .. tostring(result))
+	end
+
+	return HttpService:JSONEncode({ mode = mode, result = result })
+end
+
+-- Starts a session without blocking. ExecutePlayModeAsync yields for the whole
+-- session, so we spawn it and, if it's still yielding shortly after, treat that
+-- as "started". An immediate return means starting failed.
+function PlayMode.start(mode: string): string
+	local immediate: any = nil
+	local wasActive = active
+	PlayMode.markStarted()
+	task.spawn(function()
+		active = true
+		local ok, res = pcall(function()
+			if mode == "run_server" then
+				return StudioTestService:ExecuteRunModeAsync({})
+			else
+				return StudioTestService:ExecutePlayModeAsync({})
+			end
+		end)
+		active = wasActive
+		immediate = { ok = ok, res = res }
+	end)
+
+	task.wait(0.3)
+
+	if immediate then
+		if string.find(tostring(immediate.res), "previous one is still in progress", 1, true) then
+			return string.format("Could not start %s: Studio still has an old test session open. Press Stop if one is showing; if none is, a session died without ending and Studio needs a restart.", mode)
+		end
+		return string.format("Could not start %s (already in a session, or: %s)", mode, tostring(immediate.res))
+	end
+	return string.format("Started %s. Use play_control mode=stop to end it.", mode)
+end
+
+function PlayMode.markStarted()
+	local plugin = PluginRef.plugin
+	if plugin then
+		plugin:SetSetting(STARTED_KEY, { at = os.time(), studio = StudioInfo.studioId })
+	end
+end
+
+-- Does the edit window still answer? nil = the bridge itself can't be reached.
+local function editWindowAnswers(studioId: string): boolean?
+	local ok, response = Transport.request("GET", Config.URL .. Config.STUDIOS_ENDPOINT, nil, 15)
+	if not ok or not response or not response.Success then
+		return nil
+	end
+	local decoded, body = pcall(HttpService.JSONDecode, HttpService, response.Body)
+	if not decoded or type(body) ~= "table" or type(body.studios) ~= "table" then
+		return nil
+	end
+	for _, studio in body.studios do
+		if studio.studioId == studioId then
+			return studio.connected == true
+		end
+	end
+	return false
+end
+
+-- Runs in the play-mode SERVER DataModel, only for tests started through the bridge.
+local function endWhenEditWindowIsSilent(studioId: string)
+	local lastAnswer = os.clock()
+	local reachedBridge = false
+	while RunService:IsRunning() do
+		local answers = editWindowAnswers(studioId)
+		if answers ~= nil then
+			reachedBridge = true
+		elseif not reachedBridge and os.clock() - lastAnswer > SILENT_FOR then
+			-- never got through once: that says nothing about the edit window
+			warn("[Claude Bridge] This test can't reach the bridge, so it won't end itself if the edit window goes silent.")
+			return
+		end
+		if answers then
+			lastAnswer = os.clock()
+		elseif reachedBridge and os.clock() - lastAnswer > SILENT_FOR then
+			warn("[Claude Bridge] The edit window went silent: ending this test.")
+			pcall(function()
+				StudioTestService:EndTest({ endedBecause = "edit window went silent" })
+			end)
+			return
+		end
+		task.wait(ASK_EVERY)
+	end
+end
+
+function PlayMode.signalStop()
+	local plugin = PluginRef.plugin
+	if plugin then
+		plugin:SetSetting(STOP_FLAG, true)
+	end
+end
+
+function PlayMode.stopAndWait(): string
+	local mine = active
+	PlayMode.signalStop()
+	task.wait(1.2)
+	if not mine then
+		return "Sent stop signal to the play session."
+	end
+	local waited = 0
+	while active and waited < 10 do
+		task.wait(0.25)
+		waited += 0.25
+	end
+	return "Sent stop signal to the play session. " .. (if active then "IT HAS NOT ENDED YET." else "It has ended.")
+end
+
+-- Runs in the play-mode SERVER DataModel: watches for the edit-mode stop signal.
+function PlayMode.monitorForStop()
+	local plugin = PluginRef.plugin
+	if not plugin then
+		return
+	end
+	plugin:SetSetting(STOP_FLAG, false)
+	-- the plugin can load before the test runs: wait for it, or this loop would end at once
+	local loaded = os.clock()
+	while not RunService:IsRunning() and os.clock() - loaded < 60 do
+		task.wait(0.1)
+	end
+	local Players = game:GetService("Players")
+	local hadPlayer, emptySince = false, nil
+	-- only tests started through the bridge, never one the user started by hand
+	local started = plugin:GetSetting(STARTED_KEY)
+	plugin:SetSetting(STARTED_KEY, 0)
+	if type(started) == "table" and type(started.at) == "number" and os.time() - started.at < 60 then
+		task.spawn(endWhenEditWindowIsSilent, started.studio)
+	end
+	while RunService:IsRunning() do
+		if plugin:GetSetting(STOP_FLAG) then
+			plugin:SetSetting(STOP_FLAG, false)
+			pcall(function()
+				StudioTestService:EndTest({ stoppedByClaude = true })
+			end)
+		end
+		-- the play window closed / disconnected but this server lived on: end it, or Studio refuses every new test
+		if #Players:GetPlayers() > 0 then
+			hadPlayer, emptySince = true, nil
+		elseif hadPlayer then
+			emptySince = emptySince or os.clock()
+			if os.clock() - emptySince > 3 then
+				pcall(function()
+					StudioTestService:EndTest({ endedBecause = "client left" })
+				end)
+				emptySince = os.clock() + 30
+			end
+		end
+		task.wait(1)
+	end
+end
+
+return PlayMode
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="6"><Properties><string name="Name">PluginRef</string><ProtectedString name="Source"><![CDATA[--!strict
+-- Holds the plugin object so non-entry modules can use plugin settings as
+-- cross-DataModel storage (edit <-> play communication). Set once by Main.
+
+local PluginRef: { plugin: Plugin? } = { plugin = nil }
+
+return PluginRef
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="7"><Properties><string name="Name">Resolver</string><ProtectedString name="Source"><![CDATA[--!strict
+-- Resolves dot-separated instance paths to Instances.
+-- Accepts "game", "game.Workspace.Part", or service-rooted "Workspace.Part",
+-- "ServerScriptService.Module", etc.
+
+local Resolver = {}
+
+function Resolver.resolve(path: string?): Instance
+	if path == nil or path == "" or path == "game" or path == "Game" then
+		return game
+	end
+
+	local parts = string.split(path, ".")
+	local current: Instance?
+	local startIndex = 2
+	local first = parts[1]
+
+	if first == "game" or first == "Game" then
+		current = game
+	else
+		-- Try as a service first, then as a direct child of game.
+		local ok, service = pcall(function()
+			return game:GetService(first :: any)
+		end)
+		if ok and service then
+			current = service
+		else
+			current = game:FindFirstChild(first)
+		end
+	end
+
+	if not current then
+		error(string.format("Could not resolve '%s' (unknown root '%s')", path, tostring(first)))
+	end
+
+	for i = startIndex, #parts do
+		local segment = parts[i]
+		local nextInstance = (current :: Instance):FindFirstChild(segment)
+		if not nextInstance then
+			error(
+				string.format("Could not find '%s' under '%s'", segment, (current :: Instance):GetFullName())
+			)
+		end
+		current = nextInstance
+	end
+
+	return current :: Instance
+end
+
+-- Non-throwing variant; returns nil if the path can't be resolved.
+function Resolver.tryResolve(path: string?): Instance?
+	local ok, result = pcall(Resolver.resolve, path)
+	if ok then
+		return result
+	end
+	return nil
+end
+
+return Resolver
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="8"><Properties><string name="Name">Serialize</string><ProtectedString name="Source"><![CDATA[--!strict
+-- Converts Roblox datatypes to/from the JSON-friendly tagged form Claude uses.
+-- See the VALUE_FORMAT explainer in bridge/src/tools.ts for the wire shape.
+
+local Resolver = require(script.Parent.Resolver)
+
+local Serialize = {}
+
+local function hex(c: Color3): string
+	return string.format(
+		"#%02X%02X%02X",
+		math.clamp(math.floor(c.R * 255 + 0.5), 0, 255),
+		math.clamp(math.floor(c.G * 255 + 0.5), 0, 255),
+		math.clamp(math.floor(c.B * 255 + 0.5), 0, 255)
+	)
+end
+
+-- Roblox value -> JSON-friendly value
+function Serialize.encode(value: any): any
+	local t = typeof(value)
+	if value == nil or t == "number" or t == "string" or t == "boolean" then
+		return value
+	elseif t == "Instance" then
+		return { __type = "Instance", path = value:GetFullName(), className = value.ClassName }
+	elseif t == "EnumItem" then
+		return { __type = "Enum", value = (tostring(value):gsub("^Enum%.", "")) }
+	elseif t == "Vector3" then
+		return { __type = "Vector3", x = value.X, y = value.Y, z = value.Z }
+	elseif t == "Vector2" then
+		return { __type = "Vector2", x = value.X, y = value.Y }
+	elseif t == "Color3" then
+		return { __type = "Color3", r = value.R, g = value.G, b = value.B, hex = hex(value) }
+	elseif t == "UDim" then
+		return { __type = "UDim", scale = value.Scale, offset = value.Offset }
+	elseif t == "UDim2" then
+		return {
+			__type = "UDim2",
+			xScale = value.X.Scale,
+			xOffset = value.X.Offset,
+			yScale = value.Y.Scale,
+			yOffset = value.Y.Offset,
+		}
+	elseif t == "CFrame" then
+		return {
+			__type = "CFrame",
+			x = value.Position.X,
+			y = value.Position.Y,
+			z = value.Position.Z,
+			components = { value:GetComponents() },
+		}
+	elseif t == "BrickColor" then
+		return { __type = "BrickColor", value = tostring(value) }
+	elseif t == "NumberRange" then
+		return { __type = "NumberRange", min = value.Min, max = value.Max }
+	elseif t == "Rect" then
+		return { __type = "Rect", minX = value.Min.X, minY = value.Min.Y, maxX = value.Max.X, maxY = value.Max.Y }
+	else
+		return tostring(value)
+	end
+end
+
+-- JSON-friendly value -> Roblox value
+function Serialize.decode(value: any): any
+	if typeof(value) ~= "table" then
+		return value
+	end
+
+	local kind = value.__type
+	if not kind then
+		return value -- plain table, left as-is
+	end
+
+	if kind == "Vector3" then
+		return Vector3.new(value.x or 0, value.y or 0, value.z or 0)
+	elseif kind == "Vector2" then
+		return Vector2.new(value.x or 0, value.y or 0)
+	elseif kind == "Color3" then
+		if value.hex then
+			return Color3.fromHex(value.hex)
+		end
+		return Color3.new(value.r or 0, value.g or 0, value.b or 0)
+	elseif kind == "UDim" then
+		return UDim.new(value.scale or 0, value.offset or 0)
+	elseif kind == "UDim2" then
+		return UDim2.new(value.xScale or 0, value.xOffset or 0, value.yScale or 0, value.yOffset or 0)
+	elseif kind == "CFrame" then
+		if value.components then
+			return CFrame.new(table.unpack(value.components))
+		end
+		local cf = CFrame.new(value.x or 0, value.y or 0, value.z or 0)
+		if value.orientation then
+			cf = cf
+				* CFrame.Angles(
+					math.rad(value.orientation.x or 0),
+					math.rad(value.orientation.y or 0),
+					math.rad(value.orientation.z or 0)
+				)
+		end
+		return cf
+	elseif kind == "Enum" then
+		local enumName, itemName = string.match(value.value, "([%w_]+)%.([%w_]+)")
+		if enumName and itemName then
+			return (Enum :: any)[enumName][itemName]
+		end
+		error("Invalid Enum value: " .. tostring(value.value))
+	elseif kind == "BrickColor" then
+		return BrickColor.new(value.value)
+	elseif kind == "Instance" then
+		return Resolver.resolve(value.path)
+	elseif kind == "NumberRange" then
+		return NumberRange.new(value.min or 0, value.max or value.min or 0)
+	elseif kind == "Rect" then
+		return Rect.new(value.minX or 0, value.minY or 0, value.maxX or 0, value.maxY or 0)
+	end
+
+	error("Unknown __type: " .. tostring(kind))
+end
+
+return Serialize
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="9"><Properties><string name="Name">StudioInfo</string><ProtectedString name="Source"><![CDATA[--!strict
+-- Identifies this Studio window to the bridge so several Studios can be
+-- connected at once and each chat can be linked to one of them.
+--
+-- studioId is random per plugin load (i.e. per Studio window/session); the
+-- bridge re-finds a place after a restart by placeId instead.
+
+local HttpService = game:GetService("HttpService")
+local MarketplaceService = game:GetService("MarketplaceService")
+local StudioService = game:GetService("StudioService")
+
+local Config = require(script.Parent.Config)
+
+local StudioInfo = {}
+
+StudioInfo.studioId = string.lower((HttpService:GenerateGUID(false):gsub("-", ""))):sub(1, 12)
+
+-- Published places report their real name (game.Name is often just "Place1");
+-- looked up once per placeId because GetProductInfo yields.
+local nameCache: { [number]: string } = {}
+local lookupInFlight: { [number]: boolean } = {}
+
+local function placeName(): string
+	local placeId = game.PlaceId
+	if placeId == 0 then
+		return game.Name
+	end
+	local cached = nameCache[placeId]
+	if cached then
+		return cached
+	end
+	if not lookupInFlight[placeId] then
+		lookupInFlight[placeId] = true
+		task.spawn(function()
+			local ok, info = pcall(function()
+				return MarketplaceService:GetProductInfo(placeId)
+			end)
+			nameCache[placeId] = if ok and info and info.Name then info.Name else game.Name
+		end)
+	end
+	return game.Name
+end
+
+function StudioInfo.get(): { [string]: any }
+	local userId = 0
+	pcall(function()
+		userId = StudioService:GetUserId()
+	end)
+	return {
+		placeId = game.PlaceId,
+		gameId = game.GameId,
+		placeName = placeName(),
+		creatorId = game.CreatorId,
+		creatorType = game.CreatorType.Name,
+		userId = userId,
+		pluginVersion = Config.VERSION,
+	}
+end
+
+-- URL-encoded JSON for the poll's query string.
+function StudioInfo.encoded(): string
+	return HttpService:UrlEncode(HttpService:JSONEncode(StudioInfo.get()))
+end
+
+return StudioInfo
+]]></ProtectedString></Properties></Item>
+<Item class="Script" referent="21"><Properties><string name="Name">TaruTools</string><ProtectedString name="Source"><![CDATA[local RunService = game:GetService("RunService")
+
+if RunService:IsRunning() then
+	return
+end
+
+local Shell = require(script.Shell)
+
+local toolbar = plugin:CreateToolbar("Taru Tools")
+local button = toolbar:CreateButton("Taru Tools", "Open Taru Tools", "rbxasset://textures/ui/GuiImagePlaceholder.png")
+button.ClickableWhenViewportHidden = true
+
+local info = DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, false, false, 430, 820, 340, 400)
+local widget = plugin:CreateDockWidgetPluginGui("TaruTools", info)
+widget.Title = "Taru Tools"
+widget.Name = "TaruTools"
+
+Shell.Mount(plugin, widget)
+
+button:SetActive(widget.Enabled)
+button.Click:Connect(function()
+	widget.Enabled = not widget.Enabled
+end)
+widget:GetPropertyChangedSignal("Enabled"):Connect(function()
+	button:SetActive(widget.Enabled)
+end)
+]]></ProtectedString></Properties><Item class="ModuleScript" referent="10"><Properties><string name="Name">AnimationConverter</string><ProtectedString name="Source"><![CDATA[--!strict
+local TweenService = game:GetService("TweenService")
+
+export type Options = {
+	Secondary: number,
+	SpineSplit: number,
+	Fps: number,
+	RootScale: number,
+	RestBend: number,
+	TipFollow: number,
+	Simplify: number,
+	ArmsOn: number,
+	LegsOn: number,
+	Mirror: number,
+}
+
+export type Report = {
+	Keyframes: number,
+	Dense: number,
+	Length: number,
+	Poses: number,
+	Warnings: { string },
+}
+
+type Key = {
+	Time: number,
+	Value: CFrame,
+	Weight: number,
+	Style: Enum.PoseEasingStyle,
+	Direction: Enum.PoseEasingDirection,
+}
+
+type Segment = {
+	Rest: number,
+	Speed: number,
+	Gain: number,
+	Min: number,
+	Max: number,
+}
+
+type Limb = {
+	Pose: string,
+	Joint: CFrame,
+	Upper: string,
+	Lower: string,
+	Tip: string,
+	Leg: boolean,
+	Mid: Segment,
+	End: Segment,
+}
+
+type Spring = { Angle: number, Velocity: number }
+
+type Tracker = { Previous: CFrame?, Omega: number, Speed: number }
+
+type Dynamics = { Mid: Spring, End: Spring, Upper: Tracker, Lower: Tracker }
+
+type Frame = {
+	Root: CFrame?,
+	RootWeight: number,
+	TorsoRot: CFrame,
+	TorsoPos: Vector3,
+	TorsoWeight: number,
+	Head: CFrame?,
+	HeadWeight: number,
+	Limbs: { [number]: { Local: CFrame, Weight: number } },
+}
+
+local AnimationConverter = {}
+
+AnimationConverter.Defaults = {
+	Secondary = 1,
+	SpineSplit = 0.5,
+	Fps = 30,
+	RootScale = 1,
+	RestBend = 1,
+	TipFollow = 1,
+	Simplify = 0.3,
+	ArmsOn = 1,
+	LegsOn = 1,
+	Mirror = 0,
+}
+
+local EasingFromPrevious = true
+local SimRate = 120
+local WarmupPasses = 3
+local Frequency = 20
+local Damping = 0.55
+
+local Flip = CFrame.new(0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 1, 0)
+local RightSide = CFrame.new(0, 0, 0, 0, 0, 1, 0, 1, 0, -1, 0, 0)
+local LeftSide = CFrame.new(0, 0, 0, 0, 0, -1, 0, 1, 0, 1, 0, 0)
+
+local ArmMid: Segment = { Rest = 0.12, Speed = 0.09, Gain = 1.4, Min = 0, Max = 2.4 }
+local ArmEnd: Segment = { Rest = 0, Speed = 0, Gain = 0.5, Min = -0.6, Max = 0.6 }
+local LegMid: Segment = { Rest = -0.05, Speed = -0.03, Gain = 1.4, Min = -2.5, Max = 0 }
+local LegEnd: Segment = { Rest = 0, Speed = 0, Gain = 0.4, Min = -0.5, Max = 0.5 }
+
+local Limbs: { Limb } = {
+	{ Pose = "Right Arm", Joint = RightSide, Upper = "RightUpperArm", Lower = "RightLowerArm", Tip = "RightHand", Leg = false, Mid = ArmMid, End = ArmEnd },
+	{ Pose = "Left Arm", Joint = LeftSide, Upper = "LeftUpperArm", Lower = "LeftLowerArm", Tip = "LeftHand", Leg = false, Mid = ArmMid, End = ArmEnd },
+	{ Pose = "Right Leg", Joint = RightSide, Upper = "RightUpperLeg", Lower = "RightLowerLeg", Tip = "RightFoot", Leg = true, Mid = LegMid, End = LegEnd },
+	{ Pose = "Left Leg", Joint = LeftSide, Upper = "LeftUpperLeg", Lower = "LeftLowerLeg", Tip = "LeftFoot", Leg = true, Mid = LegMid, End = LegEnd },
+}
+
+local StyleMap: { [string]: Enum.EasingStyle } = {
+	Linear = Enum.EasingStyle.Linear,
+	Cubic = Enum.EasingStyle.Cubic,
+	CubicV2 = Enum.EasingStyle.Cubic,
+	Elastic = Enum.EasingStyle.Elastic,
+	Bounce = Enum.EasingStyle.Bounce,
+}
+
+local function RotationOnly(cframe: CFrame): CFrame
+	return cframe - cframe.Position
+end
+
+local function Fraction(rotation: CFrame, amount: number): CFrame
+	local axis, angle = rotation:ToAxisAngle()
+	if math.abs(angle) < 1e-6 then
+		return CFrame.identity
+	end
+	return CFrame.fromAxisAngle(axis, angle * amount)
+end
+
+local function Ease(alpha: number, style: Enum.PoseEasingStyle, direction: Enum.PoseEasingDirection): number
+	if style == Enum.PoseEasingStyle.Constant then
+		return 0
+	end
+	local mapped = StyleMap[style.Name] or Enum.EasingStyle.Linear
+	return TweenService:GetValue(alpha, mapped, (Enum.EasingDirection :: any)[direction.Name])
+end
+
+local function Sample(track: { Key }?, time: number): (CFrame?, number)
+	if not track or #track == 0 then
+		return nil, 0
+	end
+	local count = #track
+	local first = track[1]
+	local last = track[count]
+	if time <= first.Time then
+		return first.Value, first.Weight
+	end
+	if time >= last.Time then
+		return last.Value, last.Weight
+	end
+	for index = 2, count do
+		local after = track[index]
+		if time <= after.Time then
+			local before = track[index - 1]
+			local span = after.Time - before.Time
+			local alpha = if span > 0 then (time - before.Time) / span else 1
+			local owner = if EasingFromPrevious then after else before
+			local eased = Ease(alpha, owner.Style, owner.Direction)
+			return before.Value:Lerp(after.Value, eased), before.Weight + (after.Weight - before.Weight) * alpha
+		end
+	end
+	return last.Value, last.Weight
+end
+
+local function Collect(sequence: KeyframeSequence): ({ [string]: { Key } }, { Keyframe })
+	local tracks: { [string]: { Key } } = {}
+	local keyframes: { Keyframe } = {}
+	for _, child in sequence:GetChildren() do
+		if child:IsA("Keyframe") then
+			table.insert(keyframes, child)
+		end
+	end
+	table.sort(keyframes, function(a, b)
+		return a.Time < b.Time
+	end)
+	for _, keyframe in keyframes do
+		for _, descendant in keyframe:GetDescendants() do
+			if descendant:IsA("Pose") then
+				local list = tracks[descendant.Name]
+				if not list then
+					list = {}
+					tracks[descendant.Name] = list
+				end
+				table.insert(list :: { Key }, {
+					Time = keyframe.Time,
+					Value = descendant.CFrame,
+					Weight = descendant.Weight,
+					Style = descendant.EasingStyle,
+					Direction = descendant.EasingDirection,
+				})
+			end
+		end
+	end
+	return tracks, keyframes
+end
+
+local function Reflect(cframe: CFrame): CFrame
+	local x, y, z, r00, r01, r02, r10, r11, r12, r20, r21, r22 = cframe:GetComponents()
+	return CFrame.new(-x, y, z, r00, -r01, -r02, -r10, r11, r12, -r20, r21, r22)
+end
+
+local function ReadFrame(tracks: { [string]: { Key } }, time: number, scale: number, mirror: boolean): Frame
+	local torsoValue, torsoWeight = Sample(tracks.Torso, time)
+	local torso = Flip * (torsoValue or CFrame.identity) * Flip:Inverse()
+	local headValue, headWeight = Sample(tracks.Head, time)
+	local rootValue, rootWeight = Sample(tracks.HumanoidRootPart, time)
+
+	local frame: Frame = {
+		Root = if rootValue then CFrame.new(rootValue.Position * scale) * RotationOnly(rootValue) else nil,
+		RootWeight = rootWeight,
+		TorsoRot = RotationOnly(torso),
+		TorsoPos = torso.Position * scale,
+		TorsoWeight = torsoWeight,
+		Head = if headValue then RotationOnly(Flip * headValue * Flip:Inverse()) else nil,
+		HeadWeight = headWeight,
+		Limbs = {},
+	}
+
+	for index, limb in Limbs do
+		local value, weight = Sample(tracks[limb.Pose], time)
+		if value then
+			frame.Limbs[index] = {
+				Local = RotationOnly(limb.Joint * value * limb.Joint:Inverse()),
+				Weight = weight,
+			}
+		end
+	end
+
+	if mirror then
+		frame.TorsoRot = Reflect(frame.TorsoRot)
+		frame.TorsoPos = Vector3.new(-frame.TorsoPos.X, frame.TorsoPos.Y, frame.TorsoPos.Z)
+		if frame.Head then
+			frame.Head = Reflect(frame.Head)
+		end
+		local swapped = {}
+		for index, data in frame.Limbs do
+			local partner = if index % 2 == 1 then index + 1 else index - 1
+			swapped[partner] = { Local = Reflect(data.Local), Weight = data.Weight }
+		end
+		frame.Limbs = swapped
+	end
+	return frame
+end
+
+local function NewTracker(): Tracker
+	return { Previous = nil, Omega = 0, Speed = 0 }
+end
+
+local function Track(tracker: Tracker, world: CFrame, dt: number): (number, number)
+	local previous = tracker.Previous
+	tracker.Previous = world
+	if not previous then
+		return 0, 0
+	end
+	local axis, angle = (world * previous:Inverse()):ToAxisAngle()
+	local omega = if math.abs(angle) > 1e-7 then axis * (angle / dt) else Vector3.zero
+	local about = world:VectorToObjectSpace(omega).X
+	local smoothed = tracker.Omega + (about - tracker.Omega) * (1 - math.exp(-dt / 0.03))
+	local drive = (smoothed - tracker.Omega) / dt
+	tracker.Omega = smoothed
+	tracker.Speed += (omega.Magnitude - tracker.Speed) * (1 - math.exp(-dt / 0.12))
+	return drive, tracker.Speed
+end
+
+local function Advance(state: Spring, segment: Segment, drive: number, speed: number, amount: number, dt: number, restScale: number, gainScale: number)
+	local target = math.clamp((segment.Rest * restScale + segment.Speed * speed) * amount, segment.Min, segment.Max)
+	local acceleration = -Frequency * Frequency * (state.Angle - target)
+		- 2 * Damping * Frequency * state.Velocity
+		- segment.Gain * gainScale * amount * drive
+	state.Velocity += acceleration * dt
+	state.Angle += state.Velocity * dt
+	if state.Angle < segment.Min then
+		state.Angle = segment.Min
+		state.Velocity = math.max(state.Velocity, 0)
+	elseif state.Angle > segment.Max then
+		state.Angle = segment.Max
+		state.Velocity = math.min(state.Velocity, 0)
+	end
+end
+
+local function Simulate(tracks: { [string]: { Key } }, length: number, loop: boolean, options: Options)
+	local dt = 1 / SimRate
+	local steps = math.ceil(length * SimRate) + 1
+	local passes = if loop then WarmupPasses else 1
+	local prefill = if loop then 0 else math.floor(SimRate * 0.6)
+
+	local dynamics: { Dynamics } = {}
+	local recorded = {}
+	for index in Limbs do
+		dynamics[index] = {
+			Mid = { Angle = 0, Velocity = 0 },
+			End = { Angle = 0, Velocity = 0 },
+			Upper = NewTracker(),
+			Lower = NewTracker(),
+		}
+		recorded[index] = { Mid = table.create(steps, 0), End = table.create(steps, 0) }
+	end
+
+	local function Step(time: number, record: number?)
+		local frame = ReadFrame(tracks, time, options.RootScale, options.Mirror > 0.5)
+		for index, limb in Limbs do
+			local data = frame.Limbs[index]
+			if data then
+				local state = dynamics[index]
+				local amount = options.Secondary * (if limb.Leg then options.LegsOn else options.ArmsOn)
+				local upperWorld = frame.TorsoRot * data.Local
+				local drive, speed = Track(state.Upper, upperWorld, dt)
+				Advance(state.Mid, limb.Mid, drive, speed, amount, dt, options.RestBend, 1)
+				local lowerWorld = upperWorld * CFrame.Angles(state.Mid.Angle, 0, 0)
+				local tipDrive = Track(state.Lower, lowerWorld, dt)
+				Advance(state.End, limb.End, tipDrive, 0, amount, dt, 1, options.TipFollow)
+				if record then
+					recorded[index].Mid[record] = state.Mid.Angle
+					recorded[index].End[record] = state.End.Angle
+				end
+			end
+		end
+	end
+
+	for _ = 1, prefill do
+		Step(0, nil)
+	end
+	for pass = 1, passes do
+		for step = 1, steps do
+			Step(math.min((step - 1) * dt, length), if pass == passes then step else nil)
+		end
+	end
+	return recorded, steps
+end
+
+local function AddPose(parent: Instance, name: string, cframe: CFrame, weight: number): Pose
+	local pose = Instance.new("Pose")
+	pose.Name = name
+	pose.CFrame = cframe
+	pose.Weight = weight
+	pose.EasingStyle = Enum.PoseEasingStyle.Linear
+	pose.EasingDirection = Enum.PoseEasingDirection.In
+	pose.Parent = parent
+	return pose
+end
+
+type PoseData = { CFrame: CFrame, Weight: number }
+
+type Entry = {
+	Time: number,
+	Source: Keyframe?,
+	Forced: boolean,
+	Poses: { [string]: PoseData },
+}
+
+local function Timeline(keyframes: { Keyframe }, length: number, fps: number): { Entry }
+	local entries: { Entry } = {}
+	for _, keyframe in keyframes do
+		local forced = keyframe.Name ~= "Keyframe"
+		for _, child in keyframe:GetChildren() do
+			if child:IsA("KeyframeMarker") then
+				forced = true
+			end
+		end
+		table.insert(entries, { Time = keyframe.Time, Source = keyframe, Forced = forced, Poses = {} })
+	end
+	local gap = 0.35 / fps
+	for index = 0, math.floor(length * fps) do
+		local time = index / fps
+		local near = false
+		for _, keyframe in keyframes do
+			if math.abs(keyframe.Time - time) < gap then
+				near = true
+				break
+			end
+		end
+		if not near then
+			table.insert(entries, { Time = time, Source = nil, Forced = false, Poses = {} })
+		end
+	end
+	table.sort(entries, function(a, b)
+		return a.Time < b.Time
+	end)
+	entries[1].Forced = true
+	entries[#entries].Forced = true
+	return entries
+end
+
+local function Angle(a: CFrame, b: CFrame): number
+	local _, angle = (a:Inverse() * b):ToAxisAngle()
+	return math.abs(angle)
+end
+
+local function PoseError(entries: { Entry }, low: number, high: number, middle: number): number
+	local first, last, mid = entries[low], entries[high], entries[middle]
+	local alpha = (mid.Time - first.Time) / math.max(last.Time - first.Time, 1e-6)
+	local worst = 0
+	for name, data in mid.Poses do
+		local a, b = first.Poses[name], last.Poses[name]
+		if a and b then
+			local guess = a.CFrame:Lerp(b.CFrame, alpha)
+			local deviation = Angle(guess, data.CFrame) + 0.25 * (guess.Position - data.CFrame.Position).Magnitude
+			worst = math.max(worst, deviation)
+		end
+	end
+	return worst
+end
+
+local function Reduce(entries: { Entry }, tolerance: number): { Entry }
+	if tolerance <= 0 then
+		return entries
+	end
+	local keep: { [number]: boolean } = {}
+	local forced: { number } = {}
+	for index, entry in entries do
+		if entry.Forced then
+			keep[index] = true
+			table.insert(forced, index)
+		end
+	end
+	local stack: { { number } } = {}
+	for position = 1, #forced - 1 do
+		table.insert(stack, { forced[position], forced[position + 1] })
+	end
+	while #stack > 0 do
+		local range = table.remove(stack) :: { number }
+		local low, high = range[1], range[2]
+		local worst, worstIndex = 0, 0
+		for middle = low + 1, high - 1 do
+			local deviation = PoseError(entries, low, high, middle)
+			if deviation > worst then
+				worst, worstIndex = deviation, middle
+			end
+		end
+		if worst > tolerance and worstIndex > 0 then
+			keep[worstIndex] = true
+			table.insert(stack, { low, worstIndex })
+			table.insert(stack, { worstIndex, high })
+		end
+	end
+	local kept: { Entry } = {}
+	for index, entry in entries do
+		if keep[index] then
+			table.insert(kept, entry)
+		end
+	end
+	return kept
+end
+
+local function Inspect(entries: { Entry }, loop: boolean): { string }
+	local warnings: { string } = {}
+	local snaps = 0
+	for index = 2, #entries do
+		local previous, current = entries[index - 1], entries[index]
+		local dt = math.max(current.Time - previous.Time, 1e-3)
+		for name, data in current.Poses do
+			local before = previous.Poses[name]
+			if before and data.Weight > 0.5 and Angle(before.CFrame, data.CFrame) / dt > 35 then
+				snaps += 1
+				if snaps <= 3 then
+					table.insert(warnings, string.format("Fast snap in %s at %.2fs", name, current.Time))
+				end
+			end
+		end
+	end
+	if snaps > 3 then
+		table.insert(warnings, string.format("%d more fast snaps", snaps - 3))
+	end
+
+	if loop and #entries > 1 then
+		local first, last = entries[1], entries[#entries]
+		local worst, worstName = 0, ""
+		for name, data in first.Poses do
+			local other = last.Poses[name]
+			if other and data.Weight > 0.5 then
+				local gap = Angle(data.CFrame, other.CFrame)
+				if gap > worst then
+					worst, worstName = gap, name
+				end
+			end
+		end
+		if worst > 0.12 then
+			table.insert(warnings, string.format("Loop does not close: %s differs %d° between first and last frame", worstName, math.round(math.deg(worst))))
+		end
+	end
+
+	local travel = 0
+	local origin = entries[1].Poses.LowerTorso
+	for _, entry in entries do
+		local data = entry.Poses.LowerTorso
+		if data and origin then
+			travel = math.max(travel, (data.CFrame.Position - origin.CFrame.Position).Magnitude)
+		end
+	end
+	if travel > 3 then
+		table.insert(warnings, string.format("Torso travels %.1f studs, check Root scale", travel))
+	end
+	return warnings
+end
+
+AnimationConverter.Collect = Collect
+AnimationConverter.Sample = Sample
+
+function AnimationConverter.Convert(source: KeyframeSequence, given: Options?): (KeyframeSequence, Report)
+	local options: Options = table.clone(AnimationConverter.Defaults)
+	if given then
+		for key, value in given do
+			(options :: any)[key] = value
+		end
+	end
+
+	local tracks, keyframes = Collect(source)
+	if tracks.UpperTorso or tracks.LowerTorso then
+		error("already an R15 animation")
+	end
+	if not (tracks.Torso or tracks.Head or tracks["Left Arm"] or tracks["Right Arm"] or tracks["Left Leg"] or tracks["Right Leg"]) then
+		error("no R6 poses found (expected Torso, Head, Left Arm, Right Arm, Left Leg, Right Leg)")
+	end
+	if #keyframes == 0 then
+		error("no keyframes")
+	end
+
+	local length = keyframes[#keyframes].Time
+	local split = math.clamp(options.SpineSplit, 0, 1)
+	local mirror = options.Mirror > 0.5
+	local entries = Timeline(keyframes, length, math.max(options.Fps, 1))
+	local recorded, steps = Simulate(tracks, length, source.Loop, options)
+	local warnings: { string } = {}
+
+	for _, entry in entries do
+		local time = entry.Time
+		local frame = ReadFrame(tracks, time, options.RootScale, mirror)
+		local position = math.min(time * SimRate, steps - 1)
+		local low = math.floor(position)
+		local high = math.min(low + 1, steps - 1)
+		local blend = position - low
+
+		local poses = entry.Poses
+		local spineTop = Fraction(frame.TorsoRot, split)
+		poses.HumanoidRootPart = { CFrame = frame.Root or CFrame.identity, Weight = frame.RootWeight }
+		poses.LowerTorso = { CFrame = CFrame.new(frame.TorsoPos) * Fraction(frame.TorsoRot, 1 - split), Weight = frame.TorsoWeight }
+		poses.UpperTorso = { CFrame = spineTop, Weight = frame.TorsoWeight }
+		if frame.Head then
+			poses.Head = { CFrame = frame.Head, Weight = frame.HeadWeight }
+		end
+		for index, limb in Limbs do
+			local data = frame.Limbs[index]
+			if data then
+				local read = recorded[index]
+				local mid = read.Mid[low + 1] + (read.Mid[high + 1] - read.Mid[low + 1]) * blend
+				local tip = read.End[low + 1] + (read.End[high + 1] - read.End[low + 1]) * blend
+				poses[limb.Upper] = { CFrame = if limb.Leg then spineTop * data.Local else data.Local, Weight = data.Weight }
+				poses[limb.Lower] = { CFrame = CFrame.Angles(mid, 0, 0), Weight = data.Weight }
+				poses[limb.Tip] = { CFrame = CFrame.Angles(tip, 0, 0), Weight = data.Weight }
+			end
+		end
+	end
+
+	for _, issue in Inspect(entries, source.Loop) do
+		table.insert(warnings, issue)
+	end
+	for index, limb in Limbs do
+		local read = recorded[index]
+		local bound = if limb.Mid.Max > 0 then limb.Mid.Max else limb.Mid.Min
+		local hits = 0
+		for step = 1, steps do
+			if math.abs(read.Mid[step]) >= math.abs(bound) * 0.97 then
+				hits += 1
+			end
+		end
+		if hits > steps * 0.1 then
+			table.insert(warnings, string.format("%s is at full bend %d%% of the time, lower Secondary motion", limb.Lower, math.round(hits / steps * 100)))
+		end
+	end
+
+	local dense = #entries
+	local kept = Reduce(entries, options.Simplify * 0.05)
+
+	local result = Instance.new("KeyframeSequence")
+	result.Name = source.Name .. "_R15"
+	result.Loop = source.Loop
+	result.Priority = source.Priority
+
+	local order = { "HumanoidRootPart", "LowerTorso", "UpperTorso" }
+	local parentOf: { [string]: string } = { LowerTorso = "HumanoidRootPart", UpperTorso = "LowerTorso", Head = "UpperTorso" }
+	for _, limb in Limbs do
+		parentOf[limb.Upper] = if limb.Leg then "LowerTorso" else "UpperTorso"
+		parentOf[limb.Lower] = limb.Upper
+		parentOf[limb.Tip] = limb.Lower
+	end
+	table.insert(order, "Head")
+	for _, limb in Limbs do
+		table.insert(order, limb.Upper)
+		table.insert(order, limb.Lower)
+		table.insert(order, limb.Tip)
+	end
+
+	local poseCount = 0
+	for _, entry in kept do
+		local keyframe = Instance.new("Keyframe")
+		keyframe.Time = entry.Time
+		if entry.Source then
+			keyframe.Name = entry.Source.Name
+			for _, child in entry.Source:GetChildren() do
+				if child:IsA("KeyframeMarker") then
+					local marker = Instance.new("KeyframeMarker")
+					marker.Name = child.Name
+					marker.Value = child.Value
+					marker.Parent = keyframe
+				end
+			end
+		end
+		local made: { [string]: Pose } = {}
+		for _, name in order do
+			local data = entry.Poses[name]
+			if data then
+				local parentName = parentOf[name]
+				made[name] = AddPose(if parentName then made[parentName] else keyframe, name, data.CFrame, data.Weight)
+				poseCount += 1
+			end
+		end
+		keyframe.Parent = result
+	end
+
+	return result, { Keyframes = #kept, Dense = dense, Length = length, Poses = poseCount, Warnings = warnings }
+end
+
+return AnimationConverter
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="11"><Properties><string name="Name">Dummy</string><ProtectedString name="Source"><![CDATA[--!nonstrict
+local CollectionService = game:GetService("CollectionService")
+
+local Dummy = {}
+
+local Tag = "TaruTestDummy"
+local FolderName = "TaruConverted"
+
+function Dummy.Find()
+	for _, instance in CollectionService:GetTagged(Tag) do
+		if instance:IsDescendantOf(game) and not instance:GetAttribute("TaruPreviewClone") then
+			return instance
+		end
+	end
+	return nil
+end
+
+function Dummy.Resolve(instance)
+	local model = if instance:IsA("Model") then instance else instance:FindFirstAncestorOfClass("Model")
+	while model do
+		local humanoid = model:FindFirstChildOfClass("Humanoid")
+		if humanoid then
+			return model, humanoid
+		end
+		model = model:FindFirstAncestorOfClass("Model")
+	end
+	return nil
+end
+
+function Dummy.Set(instance)
+	local model, humanoid = Dummy.Resolve(instance)
+	if not model then
+		return nil, "Select a rig with a Humanoid."
+	end
+	if humanoid.RigType ~= Enum.HumanoidRigType.R15 then
+		return nil, model.Name .. " is not an R15 rig."
+	end
+	for _, tagged in CollectionService:GetTagged(Tag) do
+		CollectionService:RemoveTag(tagged, Tag)
+	end
+	CollectionService:AddTag(model, Tag)
+	return model
+end
+
+function Dummy.Clear()
+	for _, tagged in CollectionService:GetTagged(Tag) do
+		CollectionService:RemoveTag(tagged, Tag)
+	end
+end
+
+function Dummy.Folder(model)
+	local folder = model:FindFirstChild(FolderName)
+	if not folder then
+		folder = Instance.new("Folder")
+		folder.Name = FolderName
+		folder.Parent = model
+	end
+	return folder
+end
+
+Dummy.Tag = Tag
+
+return Dummy
+]]></ProtectedString></Properties></Item>
+<Item class="Folder" referent="14"><Properties><string name="Name">Panels</string></Properties><Item class="ModuleScript" referent="12"><Properties><string name="Name">IdSwap</string><ProtectedString name="Source"><![CDATA[--!nonstrict
+local ChangeHistoryService = game:GetService("ChangeHistoryService")
+local ServerStorage = game:GetService("ServerStorage")
+
+local Theme = require(script.Parent.Parent.Theme)
+
+local SettingKey = "TaruToolsIdSwap"
+local MaxLogLines = 80
+
+local IdSwap = {
+	Name = "ID swap",
+}
+
+local function Digits(text)
+	return text:match("%d+")
+end
+
+function IdSwap.Build(parent, plugin, widget, pinned)
+	local pairsList = {}
+	local saved = plugin:GetSetting(SettingKey)
+	if type(saved) == "table" then
+		for _, entry in saved do
+			if type(entry) == "table" then
+				table.insert(pairsList, { Old = tostring(entry.Old or ""), New = tostring(entry.New or ""), Label = tostring(entry.Label or "") })
+			end
+		end
+	end
+	local function Save()
+		plugin:SetSetting(SettingKey, pairsList)
+	end
+
+	local order = 0
+	local function Next()
+		order += 1
+		return order
+	end
+
+	local title = Theme.Row(pinned, 30, 1)
+	Theme.Label(title, "Animation ID swap", {
+		TextSize = 16,
+		Color = Theme.Colors.Bright,
+		Size = UDim2.new(1, 0, 1, 0),
+	})
+	Theme.Rule(pinned, 2)
+
+	local about = Theme.Row(parent, 0, Next())
+	about.AutomaticSize = Enum.AutomaticSize.Y
+	Theme.Label(about, "After you publish the R15 versions, pair each old animation ID with its new one. Find matches lists every Animation, StringValue and script that uses an old ID, and Apply swaps them in one undoable step.", {
+		Color = Theme.Colors.Muted,
+		TextSize = 12,
+		Wrap = true,
+		AutoHeight = true,
+		VerticalAlign = Enum.TextYAlignment.Top,
+	})
+	Theme.Row(parent, 8, Next())
+
+	Theme.Heading(parent, "Pairs", Next())
+	local list = Instance.new("Frame")
+	list.BackgroundTransparency = 1
+	list.BorderSizePixel = 0
+	list.AutomaticSize = Enum.AutomaticSize.Y
+	list.Size = UDim2.new(1, 0, 0, 0)
+	list.LayoutOrder = Next()
+	list.Parent = parent
+	local listLayout = Instance.new("UIListLayout")
+	listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	listLayout.Padding = UDim.new(0, 4)
+	listLayout.Parent = list
+
+	local armed = false
+	local applyButton
+	local function Disarm()
+		armed = false
+		if applyButton then
+			applyButton.SetEnabled(false)
+		end
+	end
+
+	local Render
+	Render = function()
+		for _, child in list:GetChildren() do
+			if child:IsA("Frame") then
+				child:Destroy()
+			end
+		end
+		for index, entry in pairsList do
+			local row = Theme.Row(list, 52, index)
+			Theme.Label(row, if entry.Label ~= "" then entry.Label else "Pair " .. index, {
+				Font = Theme.Mono,
+				TextSize = 10,
+				Color = Theme.Colors.Muted,
+				Size = UDim2.new(1, -30, 0, 14),
+			})
+			local old = Theme.Input(row, "Old ID", 1, UDim2.new(0.5, -22, 0, 28), UDim2.fromOffset(0, 20))
+			old.Text = entry.Old
+			local new = Theme.Input(row, "New ID", 2, UDim2.new(0.5, -22, 0, 28), UDim2.new(0.5, -10, 0, 20))
+			new.Text = entry.New
+			local remove = Theme.Button(row, "×", 3, function()
+				table.remove(pairsList, index)
+				Save()
+				Disarm()
+				Render()
+			end, UDim2.fromOffset(28, 28))
+			remove.Instance.Position = UDim2.new(1, -28, 0, 20)
+			old.FocusLost:Connect(function()
+				entry.Old = Digits(old.Text) or ""
+				old.Text = entry.Old
+				Save()
+				Disarm()
+			end)
+			new.FocusLost:Connect(function()
+				entry.New = Digits(new.Text) or ""
+				new.Text = entry.New
+				Save()
+				Disarm()
+			end)
+		end
+	end
+
+	local buttons = Theme.Row(parent, 28, Next())
+	local scan = Theme.Button(buttons, "Scan converted", 1, function() end, UDim2.new(0.5, -3, 1, 0))
+	local add = Theme.Button(buttons, "Add pair", 2, function() end, UDim2.new(0.5, -3, 1, 0))
+	add.Instance.Position = UDim2.new(0.5, 3, 0, 0)
+	Theme.Rule(parent, Next())
+
+	local actions = Theme.Row(parent, 28, Next())
+	local find = Theme.Button(actions, "Find matches", 1, function() end, UDim2.new(0.5, -3, 1, 0))
+	applyButton = Theme.Button(actions, "Apply swap", 2, function() end, UDim2.new(0.5, -3, 1, 0))
+	applyButton.Instance.Position = UDim2.new(0.5, 3, 0, 0)
+	applyButton.SetEnabled(false)
+	Theme.Rule(parent, Next())
+
+	Theme.Heading(parent, "Log", Next())
+	local logFrame = Instance.new("Frame")
+	logFrame.BackgroundTransparency = 1
+	logFrame.BorderSizePixel = 0
+	logFrame.AutomaticSize = Enum.AutomaticSize.Y
+	logFrame.Size = UDim2.new(1, 0, 0, 0)
+	logFrame.LayoutOrder = Next()
+	logFrame.Parent = parent
+	local logLayout = Instance.new("UIListLayout")
+	logLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	logLayout.Padding = UDim.new(0, 2)
+	logLayout.Parent = logFrame
+	local lines = 0
+	local function Log(text, color)
+		lines += 1
+		Theme.Label(logFrame, text, {
+			Font = Theme.Mono,
+			TextSize = 11,
+			Color = color or Theme.Colors.Text,
+			Wrap = true,
+			AutoHeight = true,
+			VerticalAlign = Enum.TextYAlignment.Top,
+			Order = lines,
+		})
+		local labels = {}
+		for _, child in logFrame:GetChildren() do
+			if child:IsA("TextLabel") then
+				table.insert(labels, child)
+			end
+		end
+		if #labels > MaxLogLines then
+			table.sort(labels, function(a, b)
+				return a.LayoutOrder < b.LayoutOrder
+			end)
+			labels[1]:Destroy()
+		end
+	end
+	local function ClearLog()
+		lines = 0
+		for _, child in logFrame:GetChildren() do
+			if child:IsA("TextLabel") then
+				child:Destroy()
+			end
+		end
+	end
+
+	local function Map()
+		local map = {}
+		for _, entry in pairsList do
+			if entry.Old ~= "" and entry.New ~= "" and entry.Old ~= entry.New then
+				map[entry.Old] = entry.New
+			end
+		end
+		return map
+	end
+
+	local function Swap(text, map)
+		local count = 0
+		local result = text:gsub("%f[%d](%d+)%f[%D]", function(number)
+			local replacement = map[number]
+			if replacement then
+				count += 1
+				return replacement
+			end
+			return nil
+		end)
+		return result, count
+	end
+
+	local function Walk(map, apply)
+		local vault = ServerStorage:FindFirstChild("TaruTools")
+		local total, touched = 0, 0
+		local checked = 0
+		for _, instance in game:GetDescendants() do
+			checked += 1
+			if checked % 800 == 0 then
+				task.wait()
+			end
+			if not (vault and instance:IsDescendantOf(vault)) then
+				local property = if instance:IsA("Animation") then "AnimationId"
+					elseif instance:IsA("StringValue") then "Value"
+					elseif instance:IsA("LuaSourceContainer") then "Source"
+					else nil
+				if property then
+					local ok, text = pcall(function()
+						return instance[property]
+					end)
+					if ok and type(text) == "string" and text ~= "" then
+						local replaced, count = Swap(text, map)
+						if count > 0 then
+							total += count
+							touched += 1
+							if apply then
+								local wrote, problem = pcall(function()
+									instance[property] = replaced
+								end)
+								if not wrote then
+									Log(instance:GetFullName() .. ": " .. tostring(problem), Theme.Colors.Bad)
+								end
+							end
+							Log(string.format("%s  %s  x%d", instance.ClassName, instance:GetFullName(), count))
+						end
+					end
+				end
+			end
+		end
+		return total, touched
+	end
+
+	local busy = false
+	local function Run(apply)
+		if busy then
+			return
+		end
+		local map = Map()
+		ClearLog()
+		if next(map) == nil then
+			Log("Add at least one pair with an old and a new ID.", Theme.Colors.Bad)
+			return
+		end
+		busy = true
+		task.spawn(function()
+			local recording = if apply then ChangeHistoryService:TryBeginRecording("Taru Tools: ID swap") else nil
+			local total, touched = Walk(map, apply)
+			if recording then
+				ChangeHistoryService:FinishRecording(recording, Enum.FinishRecordingOperation.Commit)
+			end
+			if total == 0 then
+				Log("No matches.", Theme.Colors.Warn)
+			else
+				Log(string.format("%s %d references in %d objects.", if apply then "Swapped" else "Found", total, touched), Theme.Colors.Good)
+			end
+			armed = not apply and total > 0
+			applyButton.SetEnabled(armed)
+			busy = false
+		end)
+	end
+	find.Instance.MouseButton1Click:Connect(function()
+		Run(false)
+	end)
+	applyButton.Instance.MouseButton1Click:Connect(function()
+		if armed then
+			Run(true)
+		end
+	end)
+
+	add.Instance.MouseButton1Click:Connect(function()
+		table.insert(pairsList, { Old = "", New = "", Label = "" })
+		Save()
+		Disarm()
+		Render()
+	end)
+	scan.Instance.MouseButton1Click:Connect(function()
+		ClearLog()
+		local known = {}
+		for _, entry in pairsList do
+			known[entry.Label .. "|" .. entry.Old] = true
+		end
+		local added = 0
+		for _, instance in game:GetDescendants() do
+			if instance:IsA("KeyframeSequence") and instance:GetAttribute("TaruSource") then
+				local name = tostring(instance:GetAttribute("TaruName") or instance.Name)
+				local old = Digits(tostring(instance:GetAttribute("TaruAssetId") or "")) or ""
+				if not known[name .. "|" .. old] then
+					known[name .. "|" .. old] = true
+					table.insert(pairsList, { Old = old, New = "", Label = name })
+					added += 1
+				end
+			end
+		end
+		Save()
+		Disarm()
+		Render()
+		Log(if added > 0 then added .. " converted animations added. Fill in the new IDs." else "No new converted animations found.", if added > 0 then Theme.Colors.Good else Theme.Colors.Muted)
+	end)
+
+	Render()
+end
+
+return IdSwap
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="13"><Properties><string name="Name">R6ToR15</string><ProtectedString name="Source"><![CDATA[--!nonstrict
+local Selection = game:GetService("Selection")
+local ChangeHistoryService = game:GetService("ChangeHistoryService")
+local KeyframeSequenceProvider = game:GetService("KeyframeSequenceProvider")
+local CollectionService = game:GetService("CollectionService")
+local ServerStorage = game:GetService("ServerStorage")
+
+local Theme = require(script.Parent.Parent.Theme)
+local AnimationConverter = require(script.Parent.Parent.AnimationConverter)
+local Pipeline = require(script.Parent.Parent.Pipeline)
+local Dummy = require(script.Parent.Parent.Dummy)
+local Stage = require(script.Parent.Parent.Stage)
+
+local SettingKey = "TaruToolsR6ToR15"
+local MaxLogLines = 60
+local MaxFolderItems = 300
+
+local BuiltIn = {
+	{ "Locomotion", { Secondary = 1, RestBend = 1, TipFollow = 1, SpineSplit = 0.5, ArmsOn = 1, LegsOn = 1 } },
+	{ "Combat", { Secondary = 0.6, RestBend = 0.5, TipFollow = 1.3, SpineSplit = 0.65, ArmsOn = 1, LegsOn = 1 } },
+	{ "Idle", { Secondary = 0.6, RestBend = 1.6, TipFollow = 0.8, SpineSplit = 0.4, ArmsOn = 1, LegsOn = 1 } },
+	{ "Rigid", { Secondary = 0, RestBend = 0, TipFollow = 0 } },
+}
+
+local R6ToR15 = {
+	Name = "R6 → R15",
+}
+
+local function HasR15Poses(sequence)
+	return sequence:FindFirstChild("UpperTorso", true) ~= nil or sequence:FindFirstChild("LowerTorso", true) ~= nil
+end
+
+function R6ToR15.Build(parent, plugin, widget, pinned)
+	local settings = table.clone(AnimationConverter.Defaults)
+	local flags = { PlayOnDummy = true, SendToDummy = true, Ghost = false }
+	local presets = {}
+	local camera = {}
+	local saved = plugin:GetSetting(SettingKey)
+	if type(saved) == "table" then
+		for key in settings do
+			if type(saved[key]) == "number" then
+				settings[key] = saved[key]
+			end
+		end
+		for key in flags do
+			if type(saved[key]) == "boolean" then
+				flags[key] = saved[key]
+			end
+		end
+		if type(saved.Presets) == "table" then
+			presets = saved.Presets
+		end
+		if type(saved.Camera) == "table" then
+			camera = saved.Camera
+		end
+	end
+	local function Save()
+		local data = table.clone(settings)
+		for key, value in flags do
+			data[key] = value
+		end
+		data.Presets = presets
+		data.Camera = camera
+		plugin:SetSetting(SettingKey, data)
+	end
+
+	local order = 0
+	local function Next()
+		order += 1
+		return order
+	end
+	local pinOrder = 0
+	local function PinNext()
+		pinOrder += 1
+		return pinOrder
+	end
+
+	local title = Theme.Row(pinned, 30, PinNext())
+	Theme.Label(title, "R6 → R15 Animation", {
+		TextSize = 16,
+		Color = Theme.Colors.Bright,
+		Size = UDim2.new(1, 0, 1, 0),
+	})
+	local stage = Stage.new(pinned, PinNext, widget, camera, function(values)
+		camera = values
+		Save()
+	end)
+	Theme.Rule(pinned, PinNext())
+	stage:BuildOptions(parent, Next)
+	local ghostToggle = Theme.Toggle(parent, Next(), {
+		Label = "Ghost: rigid conversion",
+		Value = flags.Ghost,
+		OnChange = function(on)
+			flags.Ghost = on
+			stage:SetGhost(on)
+			Save()
+		end,
+	})
+	Theme.Rule(parent, Next())
+
+	Theme.Heading(parent, "Source", Next())
+	local status = Theme.Row(parent, 0, Next())
+	status.AutomaticSize = Enum.AutomaticSize.Y
+	local statusLabel = Theme.Label(status, "", {
+		Color = Theme.Colors.Muted,
+		Wrap = true,
+		AutoHeight = true,
+		VerticalAlign = Enum.TextYAlignment.Top,
+	})
+	local warnRow = Theme.Row(parent, 0, Next())
+	warnRow.AutomaticSize = Enum.AutomaticSize.Y
+	local warnLabel = Theme.Label(warnRow, "", {
+		Color = Theme.Colors.Warn,
+		TextSize = 12,
+		Wrap = true,
+		AutoHeight = true,
+		VerticalAlign = Enum.TextYAlignment.Top,
+	})
+	Theme.Row(parent, 6, Next())
+	local convertButton = Theme.Button(parent, "Convert", Next(), function() end)
+
+	local idRow = Theme.Row(parent, 36, Next())
+	local idBox = Theme.Input(idRow, "Animation ID", 1, UDim2.new(1, -108, 0, 28), UDim2.fromOffset(0, 6))
+	local loadButton = Theme.Button(idRow, "Load ID", 2, function() end, UDim2.fromOffset(100, 28))
+	loadButton.Instance.Position = UDim2.new(1, -100, 0, 6)
+	Theme.Rule(parent, Next())
+
+	Theme.Heading(parent, "Test dummy", Next())
+	local dummyStatus = Theme.Row(parent, 0, Next())
+	dummyStatus.AutomaticSize = Enum.AutomaticSize.Y
+	local dummyLabel = Theme.Label(dummyStatus, "", {
+		Color = Theme.Colors.Muted,
+		Wrap = true,
+		AutoHeight = true,
+		VerticalAlign = Enum.TextYAlignment.Top,
+	})
+	Theme.Row(parent, 6, Next())
+	local dummyRow = Theme.Row(parent, 28, Next())
+	local setDummy = Theme.Button(dummyRow, "Set from selection", 1, function() end, UDim2.new(0.5, -3, 1, 0))
+	local clearDummy = Theme.Button(dummyRow, "Clear", 2, function() end, UDim2.new(0.5, -3, 1, 0))
+	clearDummy.Instance.Position = UDim2.new(0.5, 3, 0, 0)
+	Theme.Toggle(parent, Next(), {
+		Label = "Play preview on dummy",
+		Value = flags.PlayOnDummy,
+		OnChange = function(on)
+			flags.PlayOnDummy = on
+			stage:SetPlayOnDummy(on)
+			Save()
+		end,
+	})
+	Theme.Toggle(parent, Next(), {
+		Label = "Send converted files to dummy",
+		Value = flags.SendToDummy,
+		OnChange = function(on)
+			flags.SendToDummy = on
+			Save()
+		end,
+	})
+	Theme.Rule(parent, Next())
+
+	Theme.Heading(parent, "Presets", Next())
+	local chipFrame = Instance.new("Frame")
+	chipFrame.BackgroundTransparency = 1
+	chipFrame.BorderSizePixel = 0
+	chipFrame.AutomaticSize = Enum.AutomaticSize.Y
+	chipFrame.Size = UDim2.new(1, 0, 0, 0)
+	chipFrame.LayoutOrder = Next()
+	chipFrame.Parent = parent
+	local chipLayout = Instance.new("UIListLayout")
+	chipLayout.FillDirection = Enum.FillDirection.Horizontal
+	chipLayout.Wraps = true
+	chipLayout.Padding = UDim.new(0, 5)
+	chipLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	chipLayout.Parent = chipFrame
+	local presetRow = Theme.Row(parent, 38, Next())
+	local presetName = Theme.Input(presetRow, "Preset name", 1, UDim2.new(1, -168, 0, 28), UDim2.fromOffset(0, 8))
+	local savePreset = Theme.Button(presetRow, "Save", 2, function() end, UDim2.fromOffset(78, 28))
+	savePreset.Instance.Position = UDim2.new(1, -164, 0, 8)
+	local deletePreset = Theme.Button(presetRow, "Delete", 3, function() end, UDim2.fromOffset(78, 28))
+	deletePreset.Instance.Position = UDim2.new(1, -78, 0, 8)
+	Theme.Rule(parent, Next())
+
+	Theme.Heading(parent, "Settings", Next())
+	local sliders = {}
+	local toggles = {}
+	local function Recompute() end
+	local function AddSlider(key, label, min, max, step)
+		sliders[key] = Theme.Slider(parent, Next(), {
+			Label = label,
+			Min = min,
+			Max = max,
+			Step = step,
+			Value = settings[key],
+			OnChange = function(value)
+				settings[key] = value
+				Save()
+				Recompute()
+			end,
+		})
+	end
+	local function AddToggle(key, label)
+		toggles[key] = Theme.Toggle(parent, Next(), {
+			Label = label,
+			Value = settings[key] > 0.5,
+			OnChange = function(on)
+				settings[key] = if on then 1 else 0
+				Save()
+				Recompute()
+			end,
+		})
+	end
+	AddSlider("Secondary", "Secondary motion", 0, 2, 0.05)
+	AddSlider("RestBend", "Rest bend", 0, 3, 0.05)
+	AddSlider("TipFollow", "Hands and feet follow", 0, 2, 0.05)
+	AddSlider("SpineSplit", "Spine split", 0, 1, 0.05)
+	AddSlider("RootScale", "Root scale", 0.5, 2, 0.05)
+	AddSlider("Simplify", "Simplify keys", 0, 1, 0.05)
+	AddToggle("ArmsOn", "Secondary motion on arms")
+	AddToggle("LegsOn", "Secondary motion on legs")
+	AddToggle("Mirror", "Mirror left and right")
+	local fpsControl = Theme.Segmented(parent, Next(), {
+		Label = "Frame rate",
+		Options = { 30, 60 },
+		Value = settings.Fps,
+		OnChange = function(value)
+			settings.Fps = value
+			Save()
+			Recompute()
+		end,
+	})
+	Theme.Row(parent, 6, Next())
+	local function ApplySettings(values)
+		for key, control in sliders do
+			if type(values[key]) == "number" then
+				settings[key] = values[key]
+				control.Set(values[key])
+			end
+		end
+		for key, control in toggles do
+			if type(values[key]) == "number" then
+				settings[key] = values[key]
+				control.Set(values[key] > 0.5)
+			end
+		end
+		if type(values.Fps) == "number" then
+			settings.Fps = values.Fps
+			fpsControl.Set(values.Fps)
+		end
+		Save()
+	end
+	Theme.Button(parent, "Reset settings", Next(), function()
+		ApplySettings(AnimationConverter.Defaults)
+		Recompute()
+	end)
+	Theme.Rule(parent, Next())
+
+	local function Snapshot()
+		local values = {}
+		for key in AnimationConverter.Defaults do
+			values[key] = settings[key]
+		end
+		return values
+	end
+	local RebuildChips
+	RebuildChips = function()
+		for _, child in chipFrame:GetChildren() do
+			if child:IsA("TextButton") then
+				child:Destroy()
+			end
+		end
+		local position = 0
+		for _, entry in BuiltIn do
+			position += 1
+			Theme.Chip(chipFrame, entry[1], position, function()
+				ApplySettings(entry[2])
+				Recompute()
+			end)
+		end
+		local names = {}
+		for name in presets do
+			table.insert(names, name)
+		end
+		table.sort(names)
+		for _, name in names do
+			position += 1
+			Theme.Chip(chipFrame, name, position, function()
+				presetName.Text = name
+				ApplySettings(presets[name])
+				Recompute()
+			end).TextColor3 = Theme.Colors.Bright
+		end
+	end
+	savePreset.Instance.MouseButton1Click:Connect(function()
+		local name = presetName.Text:match("^%s*(.-)%s*$")
+		if name ~= "" then
+			presets[name] = Snapshot()
+			Save()
+			RebuildChips()
+		end
+	end)
+	deletePreset.Instance.MouseButton1Click:Connect(function()
+		local name = presetName.Text:match("^%s*(.-)%s*$")
+		if presets[name] then
+			presets[name] = nil
+			presetName.Text = ""
+			Save()
+			RebuildChips()
+		end
+	end)
+	RebuildChips()
+
+	Theme.Heading(parent, "Log", Next())
+	local logFrame = Instance.new("Frame")
+	logFrame.BackgroundTransparency = 1
+	logFrame.BorderSizePixel = 0
+	logFrame.AutomaticSize = Enum.AutomaticSize.Y
+	logFrame.Size = UDim2.new(1, 0, 0, 0)
+	logFrame.LayoutOrder = Next()
+	logFrame.Parent = parent
+	local logLayout = Instance.new("UIListLayout")
+	logLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	logLayout.Padding = UDim.new(0, 2)
+	logLayout.Parent = logFrame
+
+	local lines = 0
+	local function Log(text, color)
+		lines += 1
+		Theme.Label(logFrame, text, {
+			Font = Theme.Mono,
+			TextSize = 11,
+			Color = color or Theme.Colors.Text,
+			Wrap = true,
+			AutoHeight = true,
+			VerticalAlign = Enum.TextYAlignment.Top,
+			Order = lines,
+		})
+		local labels = {}
+		for _, child in logFrame:GetChildren() do
+			if child:IsA("TextLabel") then
+				table.insert(labels, child)
+			end
+		end
+		if #labels > MaxLogLines then
+			table.sort(labels, function(a, b)
+				return a.LayoutOrder < b.LayoutOrder
+			end)
+			labels[1]:Destroy()
+		end
+	end
+	local function ClearLog()
+		lines = 0
+		for _, child in logFrame:GetChildren() do
+			if child:IsA("TextLabel") then
+				child:Destroy()
+			end
+		end
+	end
+
+	local hint = Theme.Row(parent, 0, Next())
+	hint.AutomaticSize = Enum.AutomaticSize.Y
+	Theme.Label(hint, "Pick an animation or a folder of them, tune the settings against the preview, then Convert. Selecting a converted file reloads its settings so you can keep tuning it and apply the change in place. Space plays and pauses.", {
+		Color = Theme.Colors.Muted,
+		TextSize = 12,
+		Wrap = true,
+		AutoHeight = true,
+		VerticalAlign = Enum.TextYAlignment.Top,
+	})
+	local hintPad = Instance.new("UIPadding")
+	hintPad.PaddingTop = UDim.new(0, 10)
+	hintPad.Parent = hint
+
+	local fetched = {}
+	local function Fetch(assetId)
+		if not fetched[assetId] then
+			fetched[assetId] = KeyframeSequenceProvider:GetKeyframeSequenceAsync(assetId)
+		end
+		return fetched[assetId]
+	end
+
+	local function SourceOf(item)
+		if item.Kind == "edit" then
+			local source = Pipeline.FindSource(item.Target)
+			if not source then
+				error("stored source copy is missing")
+			end
+			return source
+		end
+		return item.Sequence or Fetch(item.AssetId)
+	end
+
+	local loaded = nil
+	local skipped = 0
+	local function Gather()
+		local items = {}
+		skipped = 0
+		local vault = ServerStorage:FindFirstChild("TaruTools")
+		local function Add(instance, fromFolder)
+			if instance:IsA("KeyframeSequence") then
+				if vault and instance:IsDescendantOf(vault) then
+					return
+				end
+				if Pipeline.IsConverted(instance) then
+					table.insert(items, { Kind = "edit", Target = instance, Name = instance.Name })
+				elseif fromFolder and (HasR15Poses(instance) or instance.Name:match("_R15$")) then
+					skipped += 1
+				else
+					table.insert(items, { Kind = "new", Sequence = instance, Name = instance.Name, Parent = instance.Parent })
+				end
+			elseif instance:IsA("Animation") and instance.AnimationId ~= "" and not fromFolder then
+				table.insert(items, { Kind = "new", AssetId = instance.AnimationId, Name = instance.Name, Parent = instance.Parent })
+			end
+		end
+		for _, instance in Selection:Get() do
+			if instance:IsA("KeyframeSequence") or instance:IsA("Animation") then
+				Add(instance, false)
+			else
+				for _, descendant in instance:GetDescendants() do
+					if descendant:IsA("KeyframeSequence") then
+						Add(descendant, true)
+						if #items >= MaxFolderItems then
+							break
+						end
+					end
+				end
+			end
+		end
+		if #items == 0 and loaded then
+			items[1] = loaded
+		end
+		return items
+	end
+
+	local currentSource = nil
+	local function SetStatus(text, color)
+		statusLabel.Text = text
+		statusLabel.TextColor3 = color or Theme.Colors.Text
+	end
+
+	local scheduled = false
+	Recompute = function()
+		if scheduled then
+			return
+		end
+		scheduled = true
+		task.delay(0.06, function()
+			scheduled = false
+			if not currentSource then
+				stage:SetSource(nil, nil, nil)
+				warnLabel.Text = ""
+				return
+			end
+			local ok, result, report = pcall(AnimationConverter.Convert, currentSource, settings)
+			if ok then
+				local ghost = nil
+				if flags.Ghost then
+					local rigid = table.clone(settings)
+					rigid.Secondary = 0
+					local good, converted = pcall(AnimationConverter.Convert, currentSource, rigid)
+					ghost = if good then converted else nil
+				end
+				stage:SetSource(currentSource, result, ghost)
+				warnLabel.Text = table.concat(report.Warnings, "\n")
+				result:Destroy()
+				if ghost then
+					ghost:Destroy()
+				end
+			else
+				stage:SetSource(currentSource, nil, nil)
+				warnLabel.Text = ""
+				SetStatus(tostring(result):gsub("^.-:%d+: ", ""), Theme.Colors.Bad)
+			end
+		end)
+	end
+
+	local token = 0
+	local function Describe()
+		token += 1
+		local mine = token
+		local items = Gather()
+		local edits, news = 0, 0
+		for _, item in items do
+			if item.Kind == "edit" then
+				edits += 1
+			else
+				news += 1
+			end
+		end
+		local suffix = if #items > 1 then string.format(" (%d)", #items) else ""
+		convertButton.SetText((if edits > 0 and news == 0 then "Apply to file" elseif edits > 0 then "Convert and apply" else "Convert") .. suffix)
+		convertButton.SetEnabled(#items > 0)
+
+		local item = items[1]
+		if not item then
+			currentSource = nil
+			SetStatus("Select a KeyframeSequence, Animation or folder in the Explorer, or load an ID.", Theme.Colors.Muted)
+			Recompute()
+			return
+		end
+		SetStatus("Loading " .. item.Name, Theme.Colors.Muted)
+		task.spawn(function()
+			local ok, source = pcall(SourceOf, item)
+			if mine ~= token then
+				return
+			end
+			if not ok then
+				currentSource = nil
+				SetStatus(item.Name .. ": " .. tostring(source), Theme.Colors.Bad)
+				Recompute()
+				return
+			end
+			currentSource = source
+			if item.Kind == "edit" then
+				local stored = Pipeline.ReadSettings(item.Target)
+				if stored then
+					ApplySettings(stored)
+				end
+			end
+			local _, keyframes = AnimationConverter.Collect(source)
+			local length = keyframes[#keyframes] and keyframes[#keyframes].Time or 0
+			local prefix = if item.Kind == "edit" then "Editing " else "Previewing "
+			local extra = if #items > 1 then string.format("  +%d more", #items - 1) else ""
+			if skipped > 0 then
+				extra ..= string.format("  (%d R15 skipped)", skipped)
+			end
+			SetStatus(string.format("%s%s  %.2fs  %d keys%s", prefix, item.Name, length, #keyframes, extra))
+			Recompute()
+		end)
+	end
+
+	local running = false
+	local function Convert()
+		if running then
+			return
+		end
+		local items = Gather()
+		if #items == 0 then
+			return
+		end
+		running = true
+		convertButton.SetEnabled(false)
+		ClearLog()
+
+		task.spawn(function()
+			local dummy = Dummy.Find()
+			local recording = ChangeHistoryService:TryBeginRecording("Taru Tools: R6 to R15")
+			local outputs = {}
+			local failed = 0
+			for position, item in items do
+				convertButton.SetText(string.format("Converting %d/%d", position, #items))
+				local ok, target, report = pcall(function()
+					if item.Kind == "edit" then
+						return Pipeline.Reapply(item.Target, settings)
+					end
+					local home = if dummy and flags.SendToDummy then Dummy.Folder(dummy) else (item.Parent or ServerStorage)
+					return Pipeline.Create(SourceOf(item), item.Name, home, settings, item.AssetId)
+				end)
+				if ok then
+					table.insert(outputs, target)
+					Log(string.format("%s  %.2fs  %d of %d keys", target.Name, report.Length, report.Keyframes, report.Dense), Theme.Colors.Good)
+					for _, warning in report.Warnings do
+						Log("  " .. warning, Theme.Colors.Warn)
+					end
+				else
+					failed += 1
+					Log(item.Name .. ": " .. tostring(target), Theme.Colors.Bad)
+				end
+				if position % 4 == 0 then
+					task.wait()
+				end
+			end
+			if recording then
+				ChangeHistoryService:FinishRecording(recording, Enum.FinishRecordingOperation.Commit)
+			end
+			if #items > 1 then
+				Log(string.format("Done: %d converted, %d failed", #outputs, failed), if failed > 0 then Theme.Colors.Warn else Theme.Colors.Good)
+			end
+			running = false
+			if #outputs > 0 then
+				Selection:Set(outputs)
+			end
+			Describe()
+		end)
+	end
+	convertButton.Instance.MouseButton1Click:Connect(Convert)
+
+	loadButton.Instance.MouseButton1Click:Connect(function()
+		local id = idBox.Text:match("%d+")
+		if not id then
+			ClearLog()
+			Log("Enter a numeric animation ID.", Theme.Colors.Bad)
+			return
+		end
+		SetStatus("Loading " .. id, Theme.Colors.Muted)
+		task.spawn(function()
+			local ok, sequence = pcall(Fetch, "rbxassetid://" .. id)
+			if not ok then
+				ClearLog()
+				Log(id .. ": " .. tostring(sequence), Theme.Colors.Bad)
+				Describe()
+				return
+			end
+			loaded = { Kind = "new", Sequence = sequence, AssetId = "rbxassetid://" .. id, Name = "Animation_" .. id }
+			Selection:Set({})
+			Describe()
+		end)
+	end)
+
+	local function DescribeDummy()
+		local dummy = Dummy.Find()
+		if dummy then
+			dummyLabel.Text = "Dummy: " .. dummy:GetFullName():gsub("^Workspace%.", "")
+			dummyLabel.TextColor3 = Theme.Colors.Text
+		else
+			dummyLabel.Text = "No dummy set. Select an R15 rig and set it to preview on it and collect converted files there."
+			dummyLabel.TextColor3 = Theme.Colors.Muted
+		end
+		return dummy
+	end
+
+	local function ApplyDummy()
+		local dummy = DescribeDummy()
+		stage:SetDummy(dummy)
+		stage:SetPlayOnDummy(flags.PlayOnDummy and dummy ~= nil)
+	end
+
+	setDummy.Instance.MouseButton1Click:Connect(function()
+		for _, instance in Selection:Get() do
+			local model, problem = Dummy.Set(instance)
+			if model then
+				ApplyDummy()
+				return
+			elseif problem then
+				ClearLog()
+				Log(problem, Theme.Colors.Bad)
+			end
+		end
+		if #Selection:Get() == 0 then
+			ClearLog()
+			Log("Select an R15 rig first.", Theme.Colors.Bad)
+		end
+	end)
+	clearDummy.Instance.MouseButton1Click:Connect(function()
+		Dummy.Clear()
+		ApplyDummy()
+	end)
+
+	local connections = {
+		Selection.SelectionChanged:Connect(Describe),
+		CollectionService:GetInstanceRemovedSignal(Dummy.Tag):Connect(function(instance)
+			if not instance:GetAttribute("TaruPreviewClone") then
+				ApplyDummy()
+			end
+		end),
+	}
+	plugin.Unloading:Connect(function()
+		stage:Destroy()
+		for _, connection in connections do
+			connection:Disconnect()
+		end
+	end)
+	parent.Destroying:Connect(function()
+		stage:Destroy()
+	end)
+
+	ghostToggle.Set(flags.Ghost)
+	stage:SetGhost(flags.Ghost)
+	ApplyDummy()
+	Describe()
+end
+
+return R6ToR15
+]]></ProtectedString></Properties></Item>
+</Item>
+<Item class="ModuleScript" referent="15"><Properties><string name="Name">Pipeline</string><ProtectedString name="Source"><![CDATA[--!nonstrict
+local HttpService = game:GetService("HttpService")
+local ServerStorage = game:GetService("ServerStorage")
+
+local AnimationConverter = require(script.Parent.AnimationConverter)
+
+local Pipeline = {}
+
+local function Sources()
+	local root = ServerStorage:FindFirstChild("TaruTools")
+	if not root then
+		root = Instance.new("Folder")
+		root.Name = "TaruTools"
+		root.Parent = ServerStorage
+	end
+	local folder = root:FindFirstChild("Sources")
+	if not folder then
+		folder = Instance.new("Folder")
+		folder.Name = "Sources"
+		folder.Parent = root
+	end
+	return folder
+end
+
+function Pipeline.IsConverted(instance)
+	return instance:GetAttribute("TaruSource") ~= nil
+end
+
+function Pipeline.FindSource(instance)
+	local guid = instance:GetAttribute("TaruSource")
+	if not guid then
+		return nil
+	end
+	local root = ServerStorage:FindFirstChild("TaruTools")
+	local folder = root and root:FindFirstChild("Sources")
+	return folder and folder:FindFirstChild(guid)
+end
+
+function Pipeline.ReadSettings(instance)
+	local raw = instance:GetAttribute("TaruSettings")
+	if type(raw) ~= "string" then
+		return nil
+	end
+	local ok, decoded = pcall(HttpService.JSONDecode, HttpService, raw)
+	return if ok and type(decoded) == "table" then decoded else nil
+end
+
+function Pipeline.Create(source, name, parent, settings, assetId)
+	local result, report = AnimationConverter.Convert(source, settings)
+	result.Name = name .. "_R15"
+	local guid = HttpService:GenerateGUID(false)
+	local copy = source:Clone()
+	copy.Name = guid
+	copy.Parent = Sources()
+	result:SetAttribute("TaruSource", guid)
+	result:SetAttribute("TaruName", name)
+	result:SetAttribute("TaruSettings", HttpService:JSONEncode(settings))
+	if assetId then
+		result:SetAttribute("TaruAssetId", assetId)
+	end
+	result.Parent = parent
+	return result, report
+end
+
+function Pipeline.Reapply(target, settings)
+	local source = Pipeline.FindSource(target)
+	if not source then
+		error("the stored source copy is gone, convert from the original again")
+	end
+	local fresh, report = AnimationConverter.Convert(source, settings)
+	for _, child in target:GetChildren() do
+		child:Destroy()
+	end
+	for _, child in fresh:GetChildren() do
+		child.Parent = target
+	end
+	target.Loop = fresh.Loop
+	target.Priority = fresh.Priority
+	target:SetAttribute("TaruSettings", HttpService:JSONEncode(settings))
+	fresh:Destroy()
+	return target, report
+end
+
+return Pipeline
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="16"><Properties><string name="Name">Registry</string><ProtectedString name="Source"><![CDATA[--!nonstrict
+local Panels = script.Parent.Panels
+
+return {
+	require(Panels.R6ToR15),
+	require(Panels.IdSwap),
+}
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="17"><Properties><string name="Name">Rig</string><ProtectedString name="Source"><![CDATA[--!nonstrict
+local Players = game:GetService("Players")
+
+local AnimationConverter = require(script.Parent.AnimationConverter)
+
+local Rig = {}
+
+local generated = {}
+
+function Rig.Generate(rigType)
+	if not generated[rigType] then
+		local description = Instance.new("HumanoidDescription")
+		local grey = Color3.fromRGB(176, 176, 184)
+		description.HeadColor = grey
+		description.TorsoColor = grey
+		description.LeftArmColor = grey
+		description.RightArmColor = grey
+		description.LeftLegColor = grey
+		description.RightLegColor = grey
+		generated[rigType] = Players:CreateHumanoidModelFromDescription(description, rigType)
+	end
+	return generated[rigType]:Clone()
+end
+
+local function CollectJoints(model)
+	local found = {}
+	for _, descendant in model:GetDescendants() do
+		if descendant:IsA("Motor6D") then
+			if descendant.Part0 and descendant.Part1 then
+				table.insert(found, { Part0 = descendant.Part0, Part1 = descendant.Part1, C0 = descendant.C0, C1 = descendant.C1 })
+			end
+		elseif descendant:IsA("AnimationConstraint") then
+			local first, second = descendant.Attachment0, descendant.Attachment1
+			if first and second and first.Parent and second.Parent then
+				table.insert(found, { Part0 = first.Parent, Part1 = second.Parent, C0 = first.CFrame, C1 = second.CFrame })
+			end
+		end
+	end
+	return found
+end
+
+function Rig.Build(model)
+	local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+	local candidates = CollectJoints(model)
+	local joints = {}
+	local transforms = {}
+	local solved = { [root] = true }
+	local queue = { root }
+	while #queue > 0 do
+		local part = table.remove(queue, 1)
+		for _, joint in candidates do
+			if joint.Part0 == part and not solved[joint.Part1] then
+				solved[joint.Part1] = true
+				joint.Name = joint.Part1.Name
+				table.insert(joints, joint)
+				transforms[joint] = CFrame.identity
+				table.insert(queue, joint.Part1)
+			end
+		end
+	end
+
+	local welds = {}
+	for _, descendant in model:GetDescendants() do
+		if (descendant:IsA("Weld") or descendant:IsA("WeldConstraint")) and descendant.Part0 and descendant.Part1 then
+			table.insert(welds, descendant)
+		end
+	end
+	local followers = {}
+	local grew = true
+	while grew do
+		grew = false
+		for _, weld in welds do
+			local a, b = weld.Part0, weld.Part1
+			if solved[a] and not solved[b] then
+				solved[b] = true
+				table.insert(followers, { Part = b, Parent = a, Offset = a.CFrame:Inverse() * b.CFrame })
+				grew = true
+			elseif solved[b] and not solved[a] then
+				solved[a] = true
+				table.insert(followers, { Part = a, Parent = b, Offset = b.CFrame:Inverse() * a.CFrame })
+				grew = true
+			end
+		end
+	end
+
+	return { Model = model, Root = root, Joints = joints, Transforms = transforms, Followers = followers }
+end
+
+function Rig.Solve(rig)
+	for _, joint in rig.Joints do
+		joint.Part1.CFrame = joint.Part0.CFrame * joint.C0 * rig.Transforms[joint] * joint.C1:Inverse()
+	end
+	for _, follower in rig.Followers do
+		follower.Part.CFrame = follower.Parent.CFrame * follower.Offset
+	end
+end
+
+function Rig.Apply(rig, tracks, time)
+	for _, joint in rig.Joints do
+		local cframe = CFrame.identity
+		local track = tracks and tracks[joint.Name]
+		if track then
+			local value, weight = AnimationConverter.Sample(track, time)
+			if value then
+				cframe = if weight >= 0.999 then value else CFrame.identity:Lerp(value, math.clamp(weight, 0, 1))
+			end
+		end
+		rig.Transforms[joint] = cframe
+	end
+end
+
+function Rig.Reset(rig)
+	for _, joint in rig.Joints do
+		rig.Transforms[joint] = CFrame.identity
+	end
+	Rig.Solve(rig)
+end
+
+function Rig.Stage(model)
+	for _, descendant in model:GetDescendants() do
+		if descendant:IsA("LuaSourceContainer") or descendant:IsA("Humanoid") or descendant:IsA("Animator") or descendant:IsA("Sound") or descendant:IsA("KeyframeSequence") or descendant:IsA("Folder") then
+			descendant:Destroy()
+		elseif descendant:IsA("BasePart") then
+			descendant.Anchored = true
+			descendant.CanCollide = false
+			descendant.CanQuery = false
+			descendant.CanTouch = false
+		end
+	end
+	model:PivotTo(CFrame.new())
+	local cframe, size = model:GetBoundingBox()
+	model:PivotTo(CFrame.new(0, size.Y / 2 - cframe.Position.Y, 0))
+	return Rig.Build(model)
+end
+
+return Rig
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="18"><Properties><string name="Name">Shell</string><ProtectedString name="Source"><![CDATA[--!nonstrict
+local Theme = require(script.Parent.Theme)
+local Registry = require(script.Parent.Registry)
+
+local Shell = {}
+
+local function List(frame)
+	local layout = Instance.new("UIListLayout")
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+	layout.Parent = frame
+	return layout
+end
+
+function Shell.Mount(plugin, widget)
+	Theme.Host = widget
+
+	local background = Instance.new("Frame")
+	background.BackgroundColor3 = Theme.Colors.Background
+	background.BorderSizePixel = 0
+	background.Size = UDim2.fromScale(1, 1)
+	background.Parent = widget
+
+	local pinned = Instance.new("Frame")
+	pinned.BackgroundTransparency = 1
+	pinned.BorderSizePixel = 0
+	pinned.AutomaticSize = Enum.AutomaticSize.Y
+	pinned.Size = UDim2.new(1, 0, 0, 0)
+	pinned.ZIndex = 2
+	pinned.Parent = background
+	local pinnedPadding = Instance.new("UIPadding")
+	pinnedPadding.PaddingLeft = UDim.new(0, 16)
+	pinnedPadding.PaddingRight = UDim.new(0, 16)
+	pinnedPadding.PaddingTop = UDim.new(0, 14)
+	List(pinned)
+
+	local root = Instance.new("ScrollingFrame")
+	root.BackgroundTransparency = 1
+	root.BorderSizePixel = 0
+	root.CanvasSize = UDim2.new()
+	root.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	root.ScrollBarThickness = 4
+	root.ScrollBarImageColor3 = Theme.Colors.Rule
+	root.Parent = background
+	pinnedPadding.Parent = pinned
+
+	local function Layout()
+		local height = pinned.AbsoluteSize.Y
+		root.Position = UDim2.fromOffset(0, height)
+		root.Size = UDim2.new(1, 0, 1, -height)
+	end
+	pinned:GetPropertyChangedSignal("AbsoluteSize"):Connect(Layout)
+	Layout()
+
+	local padding = Instance.new("UIPadding")
+	padding.PaddingLeft = UDim.new(0, 16)
+	padding.PaddingRight = UDim.new(0, 16)
+	padding.PaddingBottom = UDim.new(0, 18)
+	padding.Parent = root
+	List(root)
+
+	local header = Theme.Row(pinned, 22, 1)
+	Theme.Label(header, "TARU TOOLS", {
+		Font = Theme.Mono,
+		TextSize = 12,
+		Color = Theme.Colors.Bright,
+		Size = UDim2.new(1, 0, 1, 0),
+	})
+	Theme.Rule(pinned, 2)
+
+	local pinnedFrames = {}
+	local bodyFrames = {}
+	local tabButtons = {}
+	local function Show(index)
+		for position in bodyFrames do
+			bodyFrames[position].Visible = position == index
+			pinnedFrames[position].Visible = position == index
+		end
+		for position, button in tabButtons do
+			button.TextColor3 = if position == index then Theme.Colors.Bright else Theme.Colors.Muted
+		end
+	end
+
+	if #Registry > 1 then
+		local tabs = Theme.Row(pinned, 26, 3)
+		local tabLayout = Instance.new("UIListLayout")
+		tabLayout.FillDirection = Enum.FillDirection.Horizontal
+		tabLayout.Padding = UDim.new(0, 14)
+		tabLayout.SortOrder = Enum.SortOrder.LayoutOrder
+		tabLayout.Parent = tabs
+		for index, tool in Registry do
+			local button = Instance.new("TextButton")
+			button.BackgroundTransparency = 1
+			button.AutoButtonColor = false
+			button.Font = Theme.Sans
+			button.TextSize = 13
+			button.Text = tool.Name
+			button.Size = UDim2.new(0, 0, 1, 0)
+			button.AutomaticSize = Enum.AutomaticSize.X
+			button.LayoutOrder = index
+			button.Parent = tabs
+			tabButtons[index] = button
+			button.MouseButton1Click:Connect(function()
+				Show(index)
+			end)
+		end
+	end
+
+	for index, tool in Registry do
+		local pin = Instance.new("Frame")
+		pin.BackgroundTransparency = 1
+		pin.BorderSizePixel = 0
+		pin.AutomaticSize = Enum.AutomaticSize.Y
+		pin.Size = UDim2.new(1, 0, 0, 0)
+		pin.LayoutOrder = 10 + index
+		pin.Parent = pinned
+		List(pin)
+		pinnedFrames[index] = pin
+
+		local frame = Instance.new("Frame")
+		frame.BackgroundTransparency = 1
+		frame.BorderSizePixel = 0
+		frame.AutomaticSize = Enum.AutomaticSize.Y
+		frame.Size = UDim2.new(1, 0, 0, 0)
+		frame.LayoutOrder = index
+		frame.Parent = root
+		List(frame)
+		bodyFrames[index] = frame
+
+		tool.Build(frame, plugin, widget, pin)
+	end
+	Show(1)
+end
+
+return Shell
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="19"><Properties><string name="Name">Stage</string><ProtectedString name="Source"><![CDATA[--!nonstrict
+local CollectionService = game:GetService("CollectionService")
+local UserInputService = game:GetService("UserInputService")
+
+local Theme = require(script.Parent.Theme)
+local Rig = require(script.Parent.Rig)
+local Dummy = require(script.Parent.Dummy)
+local AnimationConverter = require(script.Parent.AnimationConverter)
+
+local Stage = {}
+Stage.__index = Stage
+
+local Target = Vector3.new(0, 2.8, 0)
+local Views = {
+	{ "Front", math.pi, 0.12 },
+	{ "Back", 0, 0.12 },
+	{ "Left", -math.pi / 2, 0.12 },
+	{ "Right", math.pi / 2, 0.12 },
+	{ "Top", math.pi, 1.4 },
+}
+
+local function Aim(camera, yaw, pitch, distance)
+	local offset = Vector3.new(math.sin(yaw) * math.cos(pitch), math.sin(pitch), math.cos(yaw) * math.cos(pitch)) * distance
+	camera.CFrame = CFrame.lookAt(Target + offset, Target)
+end
+
+function Stage.new(parent, Next, widget, saved, onChange)
+	local self = setmetatable({}, Stage)
+	saved = saved or {}
+	self.Yaw = saved.Yaw or (math.pi - 0.55)
+	self.Pitch = saved.Pitch or 0.12
+	self.Distance = saved.Distance or 13
+	self.Time = 0
+	self.Length = 0
+	self.Playing = true
+	self.Speed = saved.Speed or 1
+	self.Turntable = saved.Turntable or false
+	self.OnChange = onChange
+	self.GhostOn = false
+	self.GhostTracks = nil
+	self.GhostRig = nil
+	self.Dirty = true
+	self.PlayOnDummy = false
+	self.Dummy = nil
+	self.DummyRig = nil
+	self.Widget = widget
+	self.Panes = {}
+
+	local holder = Theme.Row(parent, 190, Next())
+	local function MakePane(key, caption, position)
+		local pane = Instance.new("Frame")
+		pane.BackgroundColor3 = Theme.Colors.Surface
+		pane.BorderSizePixel = 0
+		pane.Position = position
+		pane.Size = UDim2.new(0.5, -3, 1, 0)
+		pane.ClipsDescendants = true
+		pane.Parent = holder
+		local stroke = Instance.new("UIStroke")
+		stroke.Color = Theme.Colors.Rule
+		stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+		stroke.Parent = pane
+
+		local viewport = Instance.new("ViewportFrame")
+		viewport.BackgroundTransparency = 1
+		viewport.BorderSizePixel = 0
+		viewport.Size = UDim2.fromScale(1, 1)
+		viewport.Ambient = Color3.fromRGB(150, 150, 158)
+		viewport.LightColor = Color3.fromRGB(255, 252, 245)
+		viewport.LightDirection = Vector3.new(-0.5, -1, -0.7)
+		viewport.Parent = pane
+
+		local camera = Instance.new("Camera")
+		camera.FieldOfView = 40
+		camera.Parent = viewport
+		viewport.CurrentCamera = camera
+
+		local label = Theme.Label(pane, caption, {
+			Font = Theme.Mono,
+			TextSize = 10,
+			Color = Theme.Colors.Muted,
+			Position = UDim2.fromOffset(8, 6),
+			Size = UDim2.new(1, -16, 0, 12),
+		})
+		label.ZIndex = 3
+		local note = Theme.Label(pane, "Loading rig", {
+			TextSize = 12,
+			Color = Theme.Colors.Muted,
+			Align = Enum.TextXAlignment.Center,
+			Wrap = true,
+			Size = UDim2.new(1, -24, 1, 0),
+			Position = UDim2.fromOffset(12, 0),
+		})
+		note.ZIndex = 3
+
+		viewport.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 then
+				self.Turntable = false
+				if self.TurntableToggle then
+					self.TurntableToggle.Set(false)
+				end
+				Theme.Drag(function(moved)
+					self.Yaw -= moved.Delta.X * 0.012
+					self.Pitch = math.clamp(self.Pitch + moved.Delta.Y * 0.01, -1.2, 1.45)
+					self.Dirty = true
+				end, function()
+					self:Persist()
+				end, viewport)
+			end
+		end)
+		viewport.InputChanged:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseWheel then
+				self.Distance = math.clamp(self.Distance * (1 - input.Position.Z * 0.1), 5, 40)
+				self.Dirty = true
+				self:Persist()
+			end
+		end)
+
+		local entry = { Key = key, Pane = pane, Viewport = viewport, Camera = camera, Label = label, Note = note, Caption = caption, Tracks = nil, Rig = nil }
+		self.Panes[key] = entry
+		return entry
+	end
+	MakePane("Source", "R6 · source", UDim2.new())
+	MakePane("Result", "R15 · result", UDim2.new(0.5, 3, 0, 0))
+
+	local controls = Theme.Row(parent, 30, Next())
+	self.PlayButton = Theme.Button(controls, "Pause", 1, function()
+		self.Playing = not self.Playing
+		self.PlayButton.SetText(if self.Playing then "Pause" else "Play")
+	end, UDim2.fromOffset(60, 26))
+	self.PlayButton.Instance.Position = UDim2.fromOffset(0, 2)
+	local viewsWidth = 46
+	for index, view in Views do
+		local button = Theme.Button(controls, view[1], index + 1, function()
+			self.Yaw, self.Pitch = view[2], view[3]
+			self:Persist()
+			self.Turntable = false
+			if self.TurntableToggle then
+				self.TurntableToggle.Set(false)
+			end
+			self.Dirty = true
+		end, UDim2.fromOffset(viewsWidth, 26))
+		button.Instance.TextSize = 12
+		button.Instance.Position = UDim2.new(1, -(#Views - index + 1) * (viewsWidth + 4) + 4, 0, 2)
+	end
+
+	local readoutRow = Theme.Row(parent, 16, Next())
+	self.Readout = Theme.Label(readoutRow, "", {
+		Font = Theme.Mono,
+		TextSize = 10,
+		Color = Theme.Colors.Muted,
+		Size = UDim2.new(1, 0, 1, 0),
+	})
+
+	self.Scrub = Theme.Slider(parent, Next(), {
+		Label = "Time",
+		Min = 0,
+		Max = 1,
+		Step = 0.01,
+		Value = 0,
+		OnChange = function(value)
+			self.Time = value
+			self.Playing = false
+			self.PlayButton.SetText("Play")
+			self.Dirty = true
+		end,
+	})
+	self:LoadRig("Source", function()
+		return Rig.Generate(Enum.HumanoidRigType.R6)
+	end)
+	self:LoadRig("Result", function()
+		return Rig.Generate(Enum.HumanoidRigType.R15)
+	end)
+
+	local loop = 0
+	local running = false
+	local function Sync()
+		if widget.Enabled and not running then
+			running = true
+			loop += 1
+			local mine = loop
+			task.spawn(function()
+				local last = os.clock()
+				while running and loop == mine do
+					task.wait()
+					local now = os.clock()
+					local ok, problem = pcall(self.Step, self, now - last)
+					last = now
+					if not ok and problem ~= self.LastProblem then
+						self.LastProblem = problem
+						self.Readout.Text = "Preview error: " .. tostring(problem)
+						self.Readout.TextColor3 = Theme.Colors.Bad
+						warn("[Taru Tools] preview: " .. tostring(problem))
+					end
+				end
+			end)
+		elseif not widget.Enabled and running then
+			running = false
+			self:RestoreDummy()
+		end
+	end
+	widget:GetPropertyChangedSignal("Enabled"):Connect(Sync)
+	Sync()
+	local keys = UserInputService.InputBegan:Connect(function(input, processed)
+		if not processed and input.KeyCode == Enum.KeyCode.Space and widget.Enabled and widget:HasFocus() then
+			self.Playing = not self.Playing
+			self.PlayButton.SetText(if self.Playing then "Pause" else "Play")
+			self.Dirty = true
+		end
+	end)
+	self.Disconnect = function()
+		running = false
+		keys:Disconnect()
+	end
+
+	return self
+end
+
+function Stage:BuildOptions(parent, Next)
+	Theme.Heading(parent, "Preview", Next())
+	Theme.Segmented(parent, Next(), {
+		Label = "Speed",
+		Options = { 0.25, 0.5, 1 },
+		Value = self.Speed,
+		OnChange = function(value)
+			self.Speed = value
+			self:Persist()
+		end,
+	})
+	self.TurntableToggle = Theme.Toggle(parent, Next(), {
+		Label = "Turntable",
+		Value = self.Turntable,
+		OnChange = function(on)
+			self.Turntable = on
+			self:Persist()
+		end,
+	})
+
+end
+
+function Stage:LoadRig(key, build)
+	local entry = self.Panes[key]
+	entry.Generation = (entry.Generation or 0) + 1
+	local generation = entry.Generation
+	if entry.Rig then
+		entry.Rig.Model:Destroy()
+		entry.Rig = nil
+	end
+	entry.Note.Text = "Loading rig"
+	task.spawn(function()
+		local ok, model = pcall(build)
+		if generation ~= entry.Generation then
+			if ok and model then
+				model:Destroy()
+			end
+			return
+		end
+		if not ok or not model then
+			entry.Note.Text = "Preview unavailable"
+			warn("[Taru Tools] rig failed: " .. tostring(model))
+			return
+		end
+		local rig = Rig.Stage(model)
+		model.Parent = entry.Viewport
+		entry.Rig = rig
+		entry.Note.Text = if key == "Source" and not entry.Tracks then "Select an R6 animation" else ""
+		self.Dirty = true
+	end)
+end
+
+function Stage:Persist()
+	if not self.OnChange or self.PersistPending then
+		return
+	end
+	self.PersistPending = true
+	task.delay(0.6, function()
+		self.PersistPending = false
+		self.OnChange({ Yaw = self.Yaw, Pitch = self.Pitch, Distance = self.Distance, Speed = self.Speed, Turntable = self.Turntable })
+	end)
+end
+
+function Stage:MakeBody()
+	local model = self.Dummy
+	if model then
+		local copy = model:Clone()
+		if copy then
+			copy:SetAttribute("TaruPreviewClone", true)
+			CollectionService:RemoveTag(copy, Dummy.Tag)
+			return copy
+		end
+	end
+	return Rig.Generate(Enum.HumanoidRigType.R15)
+end
+
+function Stage:RebuildGhost()
+	if self.GhostRig then
+		self.GhostRig.Model:Destroy()
+		self.GhostRig = nil
+	end
+	if not self.GhostOn then
+		return
+	end
+	local ok, model = pcall(function()
+		return self:MakeBody()
+	end)
+	if not ok or not model then
+		return
+	end
+	local rig = Rig.Stage(model)
+	for _, descendant in model:GetDescendants() do
+		if descendant:IsA("BasePart") then
+			descendant.Transparency = 0.62
+			descendant.Color = Color3.fromRGB(120, 172, 255)
+		end
+	end
+	model.Parent = self.Panes.Result.Viewport
+	self.GhostRig = rig
+	self.Dirty = true
+end
+
+function Stage:SetGhost(on)
+	self.GhostOn = on
+	self:RebuildGhost()
+end
+
+function Stage:RestoreDummy()
+	if self.DummyRig and self.DummyPosed then
+		self.DummyPosed = false
+		Rig.Reset(self.DummyRig)
+	end
+end
+
+function Stage:SetDummy(model)
+	self:RestoreDummy()
+	self.DummyRig = nil
+	self.Dummy = model
+	local result = self.Panes.Result
+	if model then
+		result.Label.Text = "R15 · " .. model.Name
+		local ok, built = pcall(Rig.Build, model)
+		if ok then
+			self.DummyRig = built
+		end
+		self:LoadRig("Result", function()
+			return self:MakeBody()
+		end)
+	else
+		result.Label.Text = result.Caption
+		self:LoadRig("Result", function()
+			return self:MakeBody()
+		end)
+	end
+	self:RebuildGhost()
+end
+
+function Stage:SetPlayOnDummy(on)
+	self.PlayOnDummy = on
+	if not on then
+		self:RestoreDummy()
+	end
+	self.Dirty = true
+end
+
+function Stage:SetSource(source, result, ghost)
+	local length = 0
+	if source then
+		local tracks, keyframes = AnimationConverter.Collect(source)
+		self.Panes.Source.Tracks = tracks
+		length = keyframes[#keyframes] and keyframes[#keyframes].Time or 0
+	else
+		self.Panes.Source.Tracks = nil
+	end
+	if result then
+		self.Panes.Result.Tracks = (AnimationConverter.Collect(result))
+	else
+		self.Panes.Result.Tracks = nil
+	end
+	self.GhostTracks = if ghost then (AnimationConverter.Collect(ghost)) else nil
+	self.Length = length
+	if length > 0 then
+		self.Time = self.Time % length
+	else
+		self.Time = 0
+	end
+	self.Scrub.SetRange(0, math.max(length, 0.01))
+	self.Panes.Source.Note.Text = if source then "" else "Select an R6 animation"
+	if self.Panes.Source.Rig == nil and source then
+		self.Panes.Source.Note.Text = "Loading rig"
+	end
+	self.Dirty = true
+end
+
+function Stage:Step(dt)
+	if self.Turntable then
+		self.Yaw += dt * 0.6
+		self.Dirty = true
+	end
+	if self.Playing and self.Length > 0 then
+		self.Time = (self.Time + dt * self.Speed) % self.Length
+		self.Dirty = true
+	end
+	if not self.Dirty then
+		return
+	end
+	self.Dirty = false
+
+	for _, entry in self.Panes do
+		if entry.Rig then
+			Rig.Apply(entry.Rig, entry.Tracks, self.Time)
+			Rig.Solve(entry.Rig)
+		end
+		Aim(entry.Camera, self.Yaw, self.Pitch, self.Distance)
+	end
+	if self.GhostRig then
+		Rig.Apply(self.GhostRig, self.GhostTracks, self.Time)
+		Rig.Solve(self.GhostRig)
+	end
+	if self.PlayOnDummy and self.DummyRig then
+		Rig.Apply(self.DummyRig, self.Panes.Result.Tracks, self.Time)
+		Rig.Solve(self.DummyRig)
+		self.DummyPosed = true
+	end
+	self.Scrub.Set(self.Time)
+	local text = string.format("%.2f / %.2fs  %s", self.Time, self.Length, if self.Length <= 0 then "single pose" elseif self.Playing then "playing" else "paused")
+	if text ~= self.ReadoutText then
+		self.ReadoutText = text
+		self.Readout.Text = text
+		self.Readout.TextColor3 = Theme.Colors.Muted
+	end
+end
+
+function Stage:Destroy()
+	self.Disconnect()
+	self:RestoreDummy()
+end
+
+return Stage
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="20"><Properties><string name="Name">Theme</string><ProtectedString name="Source"><![CDATA[--!nonstrict
+local Theme = {}
+
+Theme.Colors = {
+	Background = Color3.fromRGB(24, 24, 26),
+	Surface = Color3.fromRGB(33, 33, 36),
+	Pressed = Color3.fromRGB(46, 46, 51),
+	Rule = Color3.fromRGB(56, 56, 61),
+	Text = Color3.fromRGB(214, 214, 219),
+	Muted = Color3.fromRGB(128, 128, 138),
+	Bright = Color3.fromRGB(242, 242, 245),
+	Good = Color3.fromRGB(132, 190, 148),
+	Bad = Color3.fromRGB(208, 102, 92),
+	Warn = Color3.fromRGB(212, 168, 92),
+}
+
+Theme.Sans = Enum.Font.BuilderSans
+Theme.Mono = Enum.Font.RobotoMono
+
+function Theme.Row(parent, height, order)
+	local row = Instance.new("Frame")
+	row.BackgroundTransparency = 1
+	row.BorderSizePixel = 0
+	row.Size = UDim2.new(1, 0, 0, height)
+	row.LayoutOrder = order
+	row.Parent = parent
+	return row
+end
+
+function Theme.Label(parent, text, props)
+	props = props or {}
+	local label = Instance.new("TextLabel")
+	label.BackgroundTransparency = 1
+	label.BorderSizePixel = 0
+	label.Text = text
+	label.Font = props.Font or Theme.Sans
+	label.TextSize = props.TextSize or 13
+	label.TextColor3 = props.Color or Theme.Colors.Text
+	label.TextXAlignment = props.Align or Enum.TextXAlignment.Left
+	label.TextYAlignment = props.VerticalAlign or Enum.TextYAlignment.Center
+	label.TextWrapped = props.Wrap or false
+	label.Size = props.Size or UDim2.new(1, 0, 0, 16)
+	label.Position = props.Position or UDim2.new()
+	label.LayoutOrder = props.Order or 0
+	if props.AutoHeight then
+		label.AutomaticSize = Enum.AutomaticSize.Y
+		label.Size = UDim2.new(1, 0, 0, 0)
+	end
+	label.Parent = parent
+	return label
+end
+
+function Theme.Heading(parent, text, order)
+	local row = Theme.Row(parent, 22, order)
+	Theme.Label(row, string.upper(text), {
+		Font = Theme.Mono,
+		TextSize = 11,
+		Color = Theme.Colors.Muted,
+		Size = UDim2.new(1, 0, 1, 0),
+		VerticalAlign = Enum.TextYAlignment.Bottom,
+	})
+	return row
+end
+
+function Theme.Rule(parent, order)
+	local row = Theme.Row(parent, 9, order)
+	local line = Instance.new("Frame")
+	line.BackgroundColor3 = Theme.Colors.Rule
+	line.BorderSizePixel = 0
+	line.AnchorPoint = Vector2.new(0, 0.5)
+	line.Position = UDim2.fromScale(0, 0.5)
+	line.Size = UDim2.new(1, 0, 0, 1)
+	line.Parent = row
+	return row
+end
+
+local function Stroke(instance, color)
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = color or Theme.Colors.Rule
+	stroke.Thickness = 1
+	stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	stroke.Parent = instance
+	return stroke
+end
+
+function Theme.Button(parent, text, order, onClick, width)
+	local button = Instance.new("TextButton")
+	button.AutoButtonColor = false
+	button.BackgroundColor3 = Theme.Colors.Surface
+	button.BorderSizePixel = 0
+	button.Font = Theme.Sans
+	button.TextSize = 13
+	button.Text = text
+	button.TextColor3 = Theme.Colors.Bright
+	button.Size = width or UDim2.new(1, 0, 0, 28)
+	button.LayoutOrder = order
+	button.Parent = parent
+	local stroke = Stroke(button)
+
+	local enabled = true
+	button.MouseEnter:Connect(function()
+		if enabled then
+			stroke.Color = Theme.Colors.Muted
+		end
+	end)
+	button.MouseLeave:Connect(function()
+		stroke.Color = Theme.Colors.Rule
+		button.BackgroundColor3 = Theme.Colors.Surface
+	end)
+	button.MouseButton1Down:Connect(function()
+		if enabled then
+			button.BackgroundColor3 = Theme.Colors.Pressed
+		end
+	end)
+	button.MouseButton1Up:Connect(function()
+		button.BackgroundColor3 = Theme.Colors.Surface
+	end)
+	button.MouseButton1Click:Connect(function()
+		if enabled then
+			onClick()
+		end
+	end)
+
+	local handle = {}
+	handle.Instance = button
+	function handle.SetEnabled(on)
+		enabled = on
+		button.TextColor3 = if on then Theme.Colors.Bright else Theme.Colors.Muted
+	end
+	function handle.SetText(value)
+		button.Text = value
+	end
+	return handle
+end
+
+function Theme.Chip(parent, text, order, onClick)
+	local chip = Instance.new("TextButton")
+	chip.AutoButtonColor = false
+	chip.BackgroundColor3 = Theme.Colors.Surface
+	chip.BorderSizePixel = 0
+	chip.Font = Theme.Sans
+	chip.TextSize = 12
+	chip.Text = text
+	chip.TextColor3 = Theme.Colors.Text
+	chip.AutomaticSize = Enum.AutomaticSize.X
+	chip.Size = UDim2.fromOffset(0, 24)
+	chip.LayoutOrder = order
+	chip.Parent = parent
+	local padding = Instance.new("UIPadding")
+	padding.PaddingLeft = UDim.new(0, 10)
+	padding.PaddingRight = UDim.new(0, 10)
+	padding.Parent = chip
+	local stroke = Stroke(chip)
+	chip.MouseEnter:Connect(function()
+		stroke.Color = Theme.Colors.Muted
+	end)
+	chip.MouseLeave:Connect(function()
+		stroke.Color = Theme.Colors.Rule
+	end)
+	chip.MouseButton1Click:Connect(onClick)
+	return chip
+end
+
+function Theme.Input(parent, placeholder, order, width, position)
+	local box = Instance.new("TextBox")
+	box.BackgroundColor3 = Theme.Colors.Surface
+	box.BorderSizePixel = 0
+	box.ClearTextOnFocus = false
+	box.Font = Theme.Mono
+	box.TextSize = 12
+	box.Text = ""
+	box.PlaceholderText = placeholder
+	box.PlaceholderColor3 = Theme.Colors.Muted
+	box.TextColor3 = Theme.Colors.Bright
+	box.TextXAlignment = Enum.TextXAlignment.Left
+	box.Size = width or UDim2.new(1, 0, 0, 28)
+	box.Position = position or UDim2.new()
+	box.LayoutOrder = order
+	box.Parent = parent
+	local padding = Instance.new("UIPadding")
+	padding.PaddingLeft = UDim.new(0, 8)
+	padding.PaddingRight = UDim.new(0, 8)
+	padding.Parent = box
+	local stroke = Stroke(box)
+	box.Focused:Connect(function()
+		stroke.Color = Theme.Colors.Muted
+	end)
+	box.FocusLost:Connect(function()
+		stroke.Color = Theme.Colors.Rule
+	end)
+	return box
+end
+
+function Theme.Drag(onMove, onEnd, source)
+	local host = Theme.Host
+	local overlay = Instance.new("TextButton")
+	overlay.Text = ""
+	overlay.AutoButtonColor = false
+	overlay.BackgroundTransparency = 1
+	overlay.BorderSizePixel = 0
+	overlay.Size = UDim2.fromScale(1, 1)
+	overlay.ZIndex = 1000
+	overlay.Parent = host
+
+	local finished = false
+	local focusLost
+	local function Finish()
+		if finished then
+			return
+		end
+		finished = true
+		if focusLost then
+			focusLost:Disconnect()
+		end
+		overlay:Destroy()
+		if onEnd then
+			onEnd()
+		end
+	end
+
+	overlay.InputChanged:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseMovement then
+			onMove(input)
+		end
+	end)
+	overlay.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+			Finish()
+		end
+	end)
+	overlay.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+			Finish()
+		end
+	end)
+	overlay.MouseButton1Up:Connect(Finish)
+	overlay.MouseLeave:Connect(Finish)
+	focusLost = host.WindowFocusReleased:Connect(Finish)
+	if source then
+		source.InputEnded:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 then
+				Finish()
+			end
+		end)
+	end
+end
+
+function Theme.Slider(parent, order, config)
+	local row = Theme.Row(parent, 38, order)
+	Theme.Label(row, config.Label, { Size = UDim2.new(1, -74, 0, 16) })
+
+	local value = Instance.new("TextBox")
+	value.BackgroundTransparency = 1
+	value.BorderSizePixel = 0
+	value.ClearTextOnFocus = true
+	value.Font = Theme.Mono
+	value.TextSize = 12
+	value.TextColor3 = Theme.Colors.Bright
+	value.TextXAlignment = Enum.TextXAlignment.Right
+	value.Size = UDim2.fromOffset(70, 16)
+	value.Position = UDim2.new(1, -70, 0, 0)
+	value.Parent = row
+
+	local hit = Instance.new("Frame")
+	hit.BackgroundTransparency = 1
+	hit.BorderSizePixel = 0
+	hit.Position = UDim2.fromOffset(0, 16)
+	hit.Size = UDim2.new(1, 0, 0, 22)
+	hit.Parent = row
+
+	local track = Instance.new("Frame")
+	track.BackgroundColor3 = Theme.Colors.Rule
+	track.BorderSizePixel = 0
+	track.AnchorPoint = Vector2.new(0, 0.5)
+	track.Position = UDim2.fromScale(0, 0.5)
+	track.Size = UDim2.new(1, 0, 0, 2)
+	track.Parent = hit
+
+	local fill = Instance.new("Frame")
+	fill.BackgroundColor3 = Theme.Colors.Muted
+	fill.BorderSizePixel = 0
+	fill.Size = UDim2.fromScale(0, 1)
+	fill.Parent = track
+
+	local thumb = Instance.new("Frame")
+	thumb.BackgroundColor3 = Theme.Colors.Bright
+	thumb.BorderSizePixel = 0
+	thumb.AnchorPoint = Vector2.new(0.5, 0.5)
+	thumb.Size = UDim2.fromOffset(6, 14)
+	thumb.Parent = track
+
+	local min, max = config.Min, config.Max
+	local current = config.Value
+	local function Render()
+		local alpha = if max > min then (current - min) / (max - min) else 0
+		fill.Size = UDim2.fromScale(alpha, 1)
+		thumb.Position = UDim2.new(alpha, 0, 0.5, 0)
+		value.Text = string.format("%." .. (config.Decimals or 2) .. "f", current)
+	end
+
+	local function Commit(raw, silent)
+		local step = config.Step or 0.01
+		current = math.clamp(math.round(raw / step) * step, min, max)
+		Render()
+		if not silent then
+			config.OnChange(current)
+		end
+	end
+
+	local function Apply(x)
+		local width = math.max(track.AbsoluteSize.X, 1)
+		local alpha = math.clamp((x - track.AbsolutePosition.X) / width, 0, 1)
+		Commit(min + alpha * (max - min), false)
+	end
+
+	hit.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+			Apply(input.Position.X)
+			if config.OnDragStart then
+				config.OnDragStart()
+			end
+			Theme.Drag(function(moved)
+				Apply(moved.Position.X)
+			end, config.OnDragEnd, hit)
+		end
+	end)
+
+	value.FocusLost:Connect(function()
+		local typed = tonumber(value.Text)
+		if typed then
+			Commit(typed, false)
+		else
+			Render()
+		end
+	end)
+
+	Render()
+
+	local handle = {}
+	function handle.Set(newValue)
+		Commit(newValue, true)
+	end
+	function handle.SetRange(newMin, newMax)
+		min, max = newMin, newMax
+		Commit(current, true)
+	end
+	return handle
+end
+
+function Theme.Segmented(parent, order, config)
+	local row = Theme.Row(parent, 30, order)
+	Theme.Label(row, config.Label, { Size = UDim2.new(1, -140, 1, 0) })
+
+	local holder = Instance.new("Frame")
+	holder.BackgroundTransparency = 1
+	holder.AnchorPoint = Vector2.new(1, 0.5)
+	holder.Position = UDim2.new(1, 0, 0.5, 0)
+	holder.Size = UDim2.fromOffset(#config.Options * 46, 24)
+	holder.Parent = row
+
+	local layout = Instance.new("UIListLayout")
+	layout.FillDirection = Enum.FillDirection.Horizontal
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+	layout.Parent = holder
+
+	local buttons = {}
+	local selected = config.Value
+	local function Render()
+		for option, button in buttons do
+			local on = option == selected
+			button.BackgroundColor3 = if on then Theme.Colors.Pressed else Theme.Colors.Surface
+			button.TextColor3 = if on then Theme.Colors.Bright else Theme.Colors.Muted
+		end
+	end
+
+	for index, option in config.Options do
+		local button = Instance.new("TextButton")
+		button.AutoButtonColor = false
+		button.BorderSizePixel = 0
+		button.Font = Theme.Mono
+		button.TextSize = 12
+		button.Text = tostring(option)
+		button.Size = UDim2.fromOffset(46, 24)
+		button.LayoutOrder = index
+		button.Parent = holder
+		Stroke(button)
+		buttons[option] = button
+		button.MouseButton1Click:Connect(function()
+			selected = option
+			Render()
+			config.OnChange(option)
+		end)
+	end
+	Render()
+
+	return {
+		Set = function(option)
+			selected = option
+			Render()
+		end,
+	}
+end
+
+function Theme.Toggle(parent, order, config)
+	local row = Theme.Row(parent, 28, order)
+	Theme.Label(row, config.Label, { Size = UDim2.new(1, -30, 1, 0) })
+
+	local box = Instance.new("Frame")
+	box.BackgroundColor3 = Theme.Colors.Surface
+	box.BorderSizePixel = 0
+	box.AnchorPoint = Vector2.new(1, 0.5)
+	box.Position = UDim2.new(1, 0, 0.5, 0)
+	box.Size = UDim2.fromOffset(16, 16)
+	box.Parent = row
+	Stroke(box)
+
+	local mark = Instance.new("Frame")
+	mark.BackgroundColor3 = Theme.Colors.Bright
+	mark.BorderSizePixel = 0
+	mark.AnchorPoint = Vector2.new(0.5, 0.5)
+	mark.Position = UDim2.fromScale(0.5, 0.5)
+	mark.Size = UDim2.fromOffset(8, 8)
+	mark.Parent = box
+
+	local click = Instance.new("TextButton")
+	click.Text = ""
+	click.BackgroundTransparency = 1
+	click.Size = UDim2.fromScale(1, 1)
+	click.Parent = row
+
+	local on = config.Value
+	local function Render()
+		mark.Visible = on
+	end
+	click.MouseButton1Click:Connect(function()
+		on = not on
+		Render()
+		config.OnChange(on)
+	end)
+	Render()
+
+	return {
+		Set = function(value)
+			on = value
+			Render()
+		end,
+	}
+end
+
+return Theme
+]]></ProtectedString></Properties></Item>
+</Item>
+<Item class="Folder" referent="44"><Properties><string name="Name">Tools</string></Properties><Item class="ModuleScript" referent="22"><Properties><string name="Name">CreateImageAsset</string><ProtectedString name="Source"><![CDATA[--!strict
+-- create_image_asset (internal, used by upload_asset without an API key):
+-- rebuild an image from raw RGBA pixels in an EditableImage and publish it as
+-- an Image asset with the logged-in Studio account.
+
+local AssetService = game:GetService("AssetService")
+local HttpService = game:GetService("HttpService")
+
+local Root = script.Parent.Parent
+local AssetUtil = require(Root.AssetUtil)
+
+return function(args: any): string
+	local w, h = tonumber(args.width), tonumber(args.height)
+	if not w or not h or type(args.pixels_b64) ~= "string" then
+		error("Missing width/height/pixels_b64")
+	end
+	local size = Vector2.new(w, h)
+	local pixels = AssetUtil.base64ToBuffer(args.pixels_b64)
+	if buffer.len(pixels) ~= w * h * 4 then
+		error(string.format("Pixel data is %d bytes; expected %d", buffer.len(pixels), w * h * 4))
+	end
+
+	local image = AssetService:CreateEditableImage({ Size = size })
+	if not image then
+		error("Studio couldn't allocate an EditableImage (memory budget?)")
+	end
+	image:WritePixelsBuffer(Vector2.zero, size, pixels)
+
+	local creatorId, creatorType = AssetUtil.creatorParams(args)
+	local ok, result, value = pcall(function()
+		return AssetService:CreateAssetAsync(image, Enum.AssetType.Image, {
+			Name = args.name or "Image",
+			Description = args.description or "",
+			CreatorId = creatorId,
+			CreatorType = creatorType,
+		})
+	end)
+	image:Destroy()
+
+	if not ok then
+		error("Upload failed: " .. tostring(result))
+	end
+	if result ~= Enum.CreateAssetResult.Success then
+		error("Upload failed: " .. tostring(result) .. " " .. tostring(value))
+	end
+	return HttpService:JSONEncode({ assetId = value, creatorId = creatorId, creatorType = creatorType.Name })
+end
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="23"><Properties><string name="Name">CreateInstance</string><ProtectedString name="Source"><![CDATA[--!strict
+-- create_instance: make a new instance under a parent, optionally with props.
+
+local HttpService = game:GetService("HttpService")
+
+local Root = script.Parent.Parent
+local Resolver = require(Root.Resolver)
+local Serialize = require(Root.Serialize)
+
+return function(args: any): string
+	local className = args.class_name
+	if type(className) ~= "string" then
+		error("Missing 'class_name'")
+	end
+
+	local parent = Resolver.resolve(args.parent)
+
+	local instance: Instance?
+	local createOk, createErr = pcall(function()
+		instance = Instance.new(className)
+	end)
+	if not createOk or not instance then
+		error("Could not create a '" .. className .. "': " .. tostring(createErr))
+	end
+	local newInstance = instance :: Instance
+
+	if type(args.name) == "string" then
+		newInstance.Name = args.name
+	end
+
+	local propErrors: { [string]: string } = {}
+	if type(args.properties) == "table" then
+		for propName, rawValue in args.properties do
+			local ok, err = pcall(function()
+				(newInstance :: any)[propName] = Serialize.decode(rawValue)
+			end)
+			if not ok then
+				propErrors[propName] = tostring(err)
+			end
+		end
+	end
+
+	-- Parent last so listeners fire with the instance fully configured.
+	newInstance.Parent = parent
+
+	local result: any = {
+		path = newInstance:GetFullName(),
+		className = newInstance.ClassName,
+	}
+	if next(propErrors) then
+		result.propertyErrors = propErrors
+	end
+	return HttpService:JSONEncode(result)
+end
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="24"><Properties><string name="Name">DeleteInstance</string><ProtectedString name="Source"><![CDATA[--!strict
+-- delete_instance: destroy an instance and its descendants.
+
+local Root = script.Parent.Parent
+local Resolver = require(Root.Resolver)
+
+return function(args: any): string
+	local instance = Resolver.resolve(args.path)
+	if instance == game then
+		error("Refusing to destroy the DataModel (game)")
+	end
+	if instance:IsA("Workspace") or instance:IsA("ServiceProvider") then
+		error("Refusing to destroy core service '" .. instance.ClassName .. "'")
+	end
+
+	local fullName = instance:GetFullName()
+	instance:Destroy()
+	return "Destroyed " .. fullName
+end
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="25"><Properties><string name="Name">EditScript</string><ProtectedString name="Source"><![CDATA[--!strict
+-- edit_script: replace an exact snippet inside a script instead of resending
+-- the whole source. Reads/writes the live editor buffer (ScriptEditorService).
+
+local ScriptEditorService = game:GetService("ScriptEditorService")
+local HttpService = game:GetService("HttpService")
+
+local Root = script.Parent.Parent
+local Resolver = require(Root.Resolver)
+
+local function countLines(s: string): number
+	local _, n = string.gsub(s, "\n", "")
+	return n
+end
+
+return function(args: any): string
+	local instance = Resolver.resolve(args.path)
+	if not instance:IsA("LuaSourceContainer") then
+		error(instance.ClassName .. " is not a script")
+	end
+	local old, new = args.old_string, args.new_string
+	if type(old) ~= "string" or old == "" then
+		error("Missing 'old_string'")
+	end
+	if type(new) ~= "string" then
+		error("Missing 'new_string'")
+	end
+
+	local okRead, source = pcall(function()
+		return ScriptEditorService:GetEditorSource(instance :: any)
+	end)
+	if not okRead then
+		error("Could not read the script (grant script-modification permission?): " .. tostring(source))
+	end
+
+	-- Find every occurrence (plain text).
+	local positions = {}
+	local from = 1
+	while true do
+		local s, e = string.find(source, old, from, true)
+		if not s then
+			break
+		end
+		table.insert(positions, s)
+		from = (e :: number) + 1
+	end
+
+	if #positions == 0 then
+		error("old_string not found in " .. instance:GetFullName() .. " (it must match exactly, including indentation)")
+	end
+	if #positions > 1 and not args.replace_all then
+		error(
+			string.format(
+				"old_string appears %d times in %s; add surrounding context to make it unique, or pass replace_all",
+				#positions,
+				instance:GetFullName()
+			)
+		)
+	end
+
+	-- Splice back-to-front so earlier positions stay valid.
+	local result = source
+	for i = #positions, 1, -1 do
+		local s = positions[i]
+		result = string.sub(result, 1, s - 1) .. new .. string.sub(result, s + #old)
+	end
+
+	ScriptEditorService:UpdateSourceAsync(instance :: any, function()
+		return result
+	end)
+
+	local firstLine = countLines(string.sub(source, 1, positions[1] - 1)) + 1
+	return HttpService:JSONEncode({
+		path = instance:GetFullName(),
+		replacements = #positions,
+		firstEditedLine = firstLine,
+		lastEditedLine = firstLine + countLines(new),
+		totalLines = countLines(result) + 1,
+	})
+end
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="26"><Properties><string name="Name">GetAssetInfo</string><ProtectedString name="Source"><![CDATA[--!strict
+-- get_asset_info: catalog info for any asset id.
+
+local HttpService = game:GetService("HttpService")
+local MarketplaceService = game:GetService("MarketplaceService")
+
+-- Enum.AssetType values by id, for a readable type name.
+local function typeName(id: number?): string?
+	if not id then
+		return nil
+	end
+	for _, item in Enum.AssetType:GetEnumItems() do
+		if item.Value == id then
+			return item.Name
+		end
+	end
+	return nil
+end
+
+return function(args: any): string
+	local id = tonumber(args.asset_id)
+	if not id then
+		error("Missing 'asset_id'")
+	end
+	local info = MarketplaceService:GetProductInfo(id, Enum.InfoType.Asset)
+	return HttpService:JSONEncode({
+		assetId = id,
+		name = info.Name,
+		description = info.Description,
+		assetType = typeName(info.AssetTypeId),
+		assetTypeId = info.AssetTypeId,
+		creator = info.Creator,
+		created = info.Created,
+		updated = info.Updated,
+		isPublicDomain = info.IsPublicDomain,
+	})
+end
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="27"><Properties><string name="Name">GetConsoleOutput</string><ProtectedString name="Source"><![CDATA[--!strict
+-- get_console_output: return the most recent Studio output/console lines.
+
+local LogService = game:GetService("LogService")
+
+local TYPE_LABEL: { [Enum.MessageType]: string } = {
+	[Enum.MessageType.MessageOutput] = "OUTPUT",
+	[Enum.MessageType.MessageInfo] = "INFO",
+	[Enum.MessageType.MessageWarning] = "WARN",
+	[Enum.MessageType.MessageError] = "ERROR",
+}
+
+return function(args: any): string
+	local count = tonumber(args.count) or 60
+	local history = LogService:GetLogHistory()
+	local total = #history
+	local startIndex = math.max(1, total - count + 1)
+
+	local lines = {}
+	for i = startIndex, total do
+		local entry: any = history[i]
+		-- Field casing on the returned table is lowercase; guard just in case.
+		local message = entry.message or entry.Message or ""
+		local messageType = entry.messageType or entry.MessageType
+		local label = TYPE_LABEL[messageType] or "OUTPUT"
+		table.insert(lines, string.format("[%s] %s", label, message))
+	end
+
+	if #lines == 0 then
+		return "(console is empty)"
+	end
+	return table.concat(lines, "\n")
+end
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="28"><Properties><string name="Name">GetProperties</string><ProtectedString name="Source"><![CDATA[--!strict
+-- get_properties: read properties and attributes of an instance.
+
+local HttpService = game:GetService("HttpService")
+
+local Root = script.Parent.Parent
+local Resolver = require(Root.Resolver)
+local Serialize = require(Root.Serialize)
+
+-- Commonly-useful properties tried when the caller doesn't specify names.
+-- Reads that error (property absent on this class) are skipped silently.
+local DEFAULT_PROPS = {
+	"Name",
+	"ClassName",
+	"Parent",
+	"Archivable",
+	"Anchored",
+	"CanCollide",
+	"CanTouch",
+	"Position",
+	"Orientation",
+	"Size",
+	"CFrame",
+	"Shape",
+	"Color",
+	"BrickColor",
+	"Material",
+	"Transparency",
+	"Reflectance",
+	"Enabled",
+	"Visible",
+	"Value",
+	"Text",
+	"TextColor3",
+	"BackgroundColor3",
+	"Disabled",
+	"SourceAssetId",
+}
+
+return function(args: any): string
+	local instance = Resolver.resolve(args.path)
+
+	local result: any = {
+		path = instance:GetFullName(),
+		className = instance.ClassName,
+		name = instance.Name,
+		properties = {},
+		attributes = {},
+	}
+
+	local explicit = type(args.properties) == "table"
+	local names = if explicit then args.properties else DEFAULT_PROPS
+
+	for _, propName in names do
+		local ok, value = pcall(function()
+			return (instance :: any)[propName]
+		end)
+		if ok then
+			local vt = typeof(value)
+			if vt ~= "function" and vt ~= "RBXScriptSignal" and vt ~= "RBXScriptConnection" then
+				result.properties[propName] = Serialize.encode(value)
+			end
+		elseif explicit then
+			-- The caller asked for this one specifically; tell them why it failed.
+			result.properties[propName] = { __error = tostring(value) }
+		end
+	end
+
+	for attrName, attrValue in instance:GetAttributes() do
+		result.attributes[attrName] = Serialize.encode(attrValue)
+	end
+
+	return HttpService:JSONEncode(result)
+end
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="29"><Properties><string name="Name">GetScriptSource</string><ProtectedString name="Source"><![CDATA[--!strict
+-- get_script_source: read the source of a Script / LocalScript / ModuleScript.
+
+local Root = script.Parent.Parent
+local Resolver = require(Root.Resolver)
+
+return function(args: any): string
+	local instance = Resolver.resolve(args.path)
+	if not instance:IsA("LuaSourceContainer") then
+		error(instance.ClassName .. " is not a script (expected Script/LocalScript/ModuleScript)")
+	end
+
+	local ok, source = pcall(function()
+		return (instance :: any).Source
+	end)
+	if not ok then
+		error(
+			"Could not read Source. When prompted, grant this plugin "
+				.. "script-modification permission, then retry. ("
+				.. tostring(source)
+				.. ")"
+		)
+	end
+
+	-- Optional line range: return just those lines, numbered, to save tokens.
+	local first, last = tonumber(args.start_line), tonumber(args.end_line)
+	if first or last then
+		local lines = string.split(source, "\n")
+		local from = math.max(1, first or 1)
+		local to = math.min(#lines, last or #lines)
+		local out = table.create(math.max(0, to - from + 1))
+		for i = from, to do
+			table.insert(out, string.format("%5d  %s", i, lines[i]))
+		end
+		return string.format("-- %s lines %d-%d of %d\n", instance:GetFullName(), from, to, #lines)
+			.. table.concat(out, "\n")
+	end
+
+	return source
+end
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="30"><Properties><string name="Name">GetSelection</string><ProtectedString name="Source"><![CDATA[--!strict
+-- get_selection: what the user has selected in the Explorer.
+
+local HttpService = game:GetService("HttpService")
+local Selection = game:GetService("Selection")
+
+return function(_args: any): string
+	local out = {}
+	for _, inst in Selection:Get() do
+		table.insert(out, { name = inst.Name, className = inst.ClassName, path = inst:GetFullName() })
+	end
+	return HttpService:JSONEncode({ selection = out, count = #out })
+end
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="31"><Properties><string name="Name">GetTree</string><ProtectedString name="Source"><![CDATA[--!strict
+-- get_tree: return the Explorer hierarchy under a path as a nested tree.
+
+local HttpService = game:GetService("HttpService")
+
+local Root = script.Parent.Parent
+local Resolver = require(Root.Resolver)
+
+local DEFAULT_DEPTH = 3
+local DEFAULT_MAX_NODES = 400
+
+return function(args: any): string
+	local rootInstance = Resolver.resolve(args.path)
+	local maxDepth = tonumber(args.depth) or DEFAULT_DEPTH
+	local maxNodes = tonumber(args.max_nodes) or DEFAULT_MAX_NODES
+
+	local count = 0
+	local truncated = false
+
+	local function build(instance: Instance, depth: number): any
+		count += 1
+		local node: any = {
+			name = instance.Name,
+			className = instance.ClassName,
+			path = instance:GetFullName(),
+		}
+
+		local children = instance:GetChildren()
+		if #children == 0 then
+			return node
+		end
+
+		if depth >= maxDepth then
+			node.childCount = #children
+			return node
+		end
+
+		local arr = {}
+		for _, child in children do
+			if count >= maxNodes then
+				truncated = true
+				break
+			end
+			table.insert(arr, build(child, depth + 1))
+		end
+		if #arr > 0 then
+			node.children = arr
+		end
+		return node
+	end
+
+	local tree = build(rootInstance, 0)
+	return HttpService:JSONEncode({
+		tree = tree,
+		nodeCount = count,
+		truncated = truncated,
+	})
+end
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="32"><Properties><string name="Name">InsertAsset</string><ProtectedString name="Source"><![CDATA[--!strict
+-- insert_asset: bring an asset into the place by id. Picks the right way to
+-- materialise it from the asset's type (Sound for audio, MeshPart for meshes,
+-- Decal for images, LoadAsset for everything else).
+
+local AssetService = game:GetService("AssetService")
+local HttpService = game:GetService("HttpService")
+local InsertService = game:GetService("InsertService")
+local MarketplaceService = game:GetService("MarketplaceService")
+local Selection = game:GetService("Selection")
+
+local Root = script.Parent.Parent
+local Resolver = require(Root.Resolver)
+
+local AUDIO, IMAGE, MESH, MESHPART = 3, 1, 4, 40
+
+return function(args: any): string
+	local id = tonumber(args.asset_id)
+	if not id then
+		error("Missing 'asset_id'")
+	end
+	local parent = Resolver.resolve(args.parent or "Workspace")
+	local unpack = args.unpack ~= false
+
+	local typeId: number? = nil
+	local name = "Asset" .. id
+	pcall(function()
+		local info = MarketplaceService:GetProductInfo(id, Enum.InfoType.Asset)
+		typeId = info.AssetTypeId
+		name = info.Name or name
+	end)
+
+	local inserted: { Instance } = {}
+
+	if typeId == AUDIO then
+		local sound = Instance.new("Sound")
+		sound.Name = name
+		sound.SoundId = "rbxassetid://" .. id
+		sound.Parent = parent
+		table.insert(inserted, sound)
+	elseif typeId == IMAGE then
+		local decal = Instance.new("Decal")
+		decal.Name = name
+		decal.Texture = "rbxassetid://" .. id
+		decal.Parent = parent
+		table.insert(inserted, decal)
+	elseif typeId == MESH or typeId == MESHPART then
+		local part = AssetService:CreateMeshPartAsync(Content.fromAssetId(id))
+		part.Name = name
+		part.Parent = parent
+		table.insert(inserted, part)
+	else
+		local ok, model = pcall(function()
+			return InsertService:LoadAsset(id)
+		end)
+		local roots: { Instance }
+		if ok then
+			roots = if unpack then (model :: Instance):GetChildren() else { model :: Instance }
+		else
+			roots = game:GetObjects("rbxassetid://" .. id)
+		end
+		for _, obj in roots do
+			obj.Parent = parent
+			table.insert(inserted, obj)
+		end
+		if ok and unpack then
+			(model :: Instance):Destroy()
+		end
+	end
+
+	Selection:Set(inserted)
+	local paths = {}
+	for _, inst in inserted do
+		table.insert(paths, { path = inst:GetFullName(), className = inst.ClassName })
+	end
+	return HttpService:JSONEncode({ assetId = id, name = name, inserted = paths })
+end
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="33"><Properties><string name="Name">PlayControl</string><ProtectedString name="Source"><![CDATA[--!strict
+-- play_control: manually start (start_play / run_server) or stop a playtest.
+
+local Root = script.Parent.Parent
+local PlayMode = require(Root.PlayMode)
+
+return function(args: any): string
+	local mode = args.mode
+	if mode == "start_play" or mode == "run_server" then
+		return PlayMode.start(mode)
+	elseif mode == "stop" then
+		return PlayMode.stopAndWait()
+	end
+	error("mode must be 'start_play', 'run_server', or 'stop'")
+end
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="34"><Properties><string name="Name">PublishModel</string><ProtectedString name="Source"><![CDATA[--!strict
+-- publish_model: publish an instance as a Model asset from Studio (logged-in
+-- account, no API key) and return its id; or push a new version of one.
+
+local AssetService = game:GetService("AssetService")
+local HttpService = game:GetService("HttpService")
+
+local Root = script.Parent.Parent
+local Resolver = require(Root.Resolver)
+local AssetUtil = require(Root.AssetUtil)
+
+return function(args: any): string
+	local instance = Resolver.resolve(args.path)
+
+	-- Model assets are published from a Model; wrap anything else in one.
+	local object: Instance = instance
+	local wrapper: Model? = nil
+	if not instance:IsA("Model") then
+		wrapper = Instance.new("Model")
+		local w = wrapper :: Model
+		w.Name = args.name or instance.Name
+		instance:Clone().Parent = w
+		object = w
+	end
+
+	local creatorId, creatorType = AssetUtil.creatorParams(args)
+	local ok, result, value = pcall(function()
+		if args.asset_id then
+			return AssetService:CreateAssetVersionAsync(object, Enum.AssetType.Model, tonumber(args.asset_id) :: number, {
+				CreatorId = creatorId,
+				CreatorType = creatorType,
+			})
+		end
+		return AssetService:CreateAssetAsync(object, Enum.AssetType.Model, {
+			Name = args.name or instance.Name,
+			Description = args.description or "",
+			CreatorId = creatorId,
+			CreatorType = creatorType,
+		})
+	end)
+	if wrapper then
+		wrapper:Destroy()
+	end
+
+	if not ok then
+		error("Publishing failed: " .. tostring(result))
+	end
+	if result ~= Enum.CreateAssetResult.Success then
+		error("Publishing failed: " .. tostring(result) .. " " .. tostring(value))
+	end
+
+	return HttpService:JSONEncode(if args.asset_id
+		then { assetId = tonumber(args.asset_id), version = value }
+		else { assetId = value, creatorId = creatorId, creatorType = creatorType.Name })
+end
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="35"><Properties><string name="Name">ResolveImageId</string><ProtectedString name="Source"><![CDATA[--!strict
+-- resolve_image_id: Decal asset id -> the Image id it wraps.
+
+local HttpService = game:GetService("HttpService")
+local InsertService = game:GetService("InsertService")
+
+local Root = script.Parent.Parent
+local AssetUtil = require(Root.AssetUtil)
+
+local function findTexture(root: Instance): string?
+	local decal = if root:IsA("Decal") then root else root:FindFirstChildWhichIsA("Decal", true)
+	return if decal then (decal :: Decal).Texture else nil
+end
+
+return function(args: any): string
+	local id = tonumber(args.asset_id)
+	if not id then
+		error("Missing 'asset_id'")
+	end
+
+	local texture: string? = nil
+	local ok, err = pcall(function()
+		local model = InsertService:LoadAsset(id)
+		texture = findTexture(model)
+		model:Destroy()
+	end)
+	if not texture then
+		pcall(function()
+			for _, obj in game:GetObjects("rbxassetid://" .. id) do
+				texture = texture or findTexture(obj)
+				obj:Destroy()
+			end
+		end)
+	end
+
+	local imageId = AssetUtil.idFromContent(texture)
+	if not imageId then
+		error(
+			"Couldn't read an image from asset "
+				.. id
+				.. " (still processing/moderating, or not a Decal). "
+				.. (if ok then "" else tostring(err))
+		)
+	end
+	return HttpService:JSONEncode({ decalId = id, imageId = imageId, content = "rbxassetid://" .. imageId })
+end
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="36"><Properties><string name="Name">RunCode</string><ProtectedString name="Source"><![CDATA[--!strict
+-- run_code: compile and run arbitrary Luau in edit mode, capturing output.
+-- print/warn are redirected into a per-run sandbox env so we don't clobber the
+-- real globals; everything else falls through to the normal environment.
+
+local HttpService = game:GetService("HttpService")
+
+local function stringify(value: any): string
+	local t = typeof(value)
+	if t == "string" then
+		return value
+	elseif t == "table" then
+		local ok, encoded = pcall(function()
+			return HttpService:JSONEncode(value)
+		end)
+		return if ok then encoded else tostring(value)
+	end
+	return tostring(value)
+end
+
+local function joinArgs(...): string
+	local packed = table.pack(...)
+	local parts = table.create(packed.n)
+	for i = 1, packed.n do
+		parts[i] = stringify(packed[i])
+	end
+	return table.concat(parts, "\t")
+end
+
+return function(args: any): string
+	local command = args.command
+	if type(command) ~= "string" then
+		error("Missing 'command' string")
+	end
+
+	if not loadstring then
+		error("loadstring is unavailable in this context")
+	end
+
+	local chunk, compileErr = loadstring(command)
+	if not chunk then
+		error("Compile error: " .. tostring(compileErr))
+	end
+
+	local output = {}
+	local function emit(header: string, ...)
+		table.insert(output, header .. " " .. joinArgs(...))
+	end
+
+	-- Sandbox env: capture print/warn, inherit everything else (game, Instance, ...).
+	local sandbox = setmetatable({}, { __index = getfenv(0) })
+	sandbox.print = function(...)
+		emit("[OUTPUT]", ...)
+	end
+	sandbox.warn = function(...)
+		emit("[WARN]", ...)
+	end
+	setfenv(chunk, sandbox)
+
+	local results = table.pack(pcall(chunk))
+	if not results[1] then
+		emit("[ERROR]", results[2])
+	elseif results.n > 1 then
+		emit("[RETURN]", table.unpack(results, 2, results.n))
+	end
+
+	if #output == 0 then
+		return "(ran successfully, no output)"
+	end
+	return table.concat(output, "\n")
+end
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="37"><Properties><string name="Name">RunInPlayMode</string><ProtectedString name="Source"><![CDATA[--!strict
+-- run_in_play_mode: run Luau inside a real playtest, capture output, auto-stop.
+
+local Root = script.Parent.Parent
+local PlayMode = require(Root.PlayMode)
+
+return function(args: any): string
+	local code = args.code
+	if type(code) ~= "string" or code == "" then
+		error("Missing 'code' string")
+	end
+
+	local timeout = math.clamp(tonumber(args.timeout) or 10, 0.1, 120)
+	local mode = if args.mode == "run_server" then "run_server" else "start_play"
+
+	return PlayMode.runScript(code, timeout, mode)
+end
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="38"><Properties><string name="Name">SearchInstances</string><ProtectedString name="Source"><![CDATA[--!strict
+-- search_instances: find instances by name substring and/or class under an ancestor.
+
+local HttpService = game:GetService("HttpService")
+
+local Root = script.Parent.Parent
+local Resolver = require(Root.Resolver)
+
+local DEFAULT_LIMIT = 100
+
+return function(args: any): string
+	local ancestor = Resolver.resolve(args.ancestor)
+	local query = if type(args.query) == "string" and args.query ~= ""
+		then string.lower(args.query)
+		else nil
+	local className = if type(args.class_name) == "string" and args.class_name ~= ""
+		then args.class_name
+		else nil
+	local limit = tonumber(args.limit) or DEFAULT_LIMIT
+
+	local matches = {}
+	local truncated = false
+
+	for _, descendant in ancestor:GetDescendants() do
+		local nameOk = query == nil or string.find(string.lower(descendant.Name), query, 1, true) ~= nil
+		local classOk = true
+		if className then
+			local ok, isA = pcall(function()
+				return descendant:IsA(className)
+			end)
+			classOk = ok and isA
+		end
+
+		if nameOk and classOk then
+			table.insert(matches, {
+				name = descendant.Name,
+				className = descendant.ClassName,
+				path = descendant:GetFullName(),
+			})
+			if #matches >= limit then
+				truncated = true
+				break
+			end
+		end
+	end
+
+	return HttpService:JSONEncode({
+		matches = matches,
+		count = #matches,
+		truncated = truncated,
+	})
+end
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="39"><Properties><string name="Name">SearchScripts</string><ProtectedString name="Source"><![CDATA[--!strict
+-- search_scripts: grep every script's source under an ancestor.
+
+local HttpService = game:GetService("HttpService")
+
+local Root = script.Parent.Parent
+local Resolver = require(Root.Resolver)
+
+return function(args: any): string
+	local ancestor = Resolver.resolve(args.ancestor)
+	local pattern = args.pattern
+	if type(pattern) ~= "string" or pattern == "" then
+		error("Missing 'pattern'")
+	end
+	local plain = not args.lua_pattern
+	local caseSensitive = args.case_sensitive == true
+	local needle = if caseSensitive then pattern else string.lower(pattern)
+	local limit = tonumber(args.limit) or 200
+
+	local matches = {}
+	local scanned, unreadable = 0, 0
+	local truncated = false
+
+	for _, inst in ancestor:GetDescendants() do
+		if not inst:IsA("LuaSourceContainer") then
+			continue
+		end
+		local ok, source = pcall(function()
+			return (inst :: any).Source
+		end)
+		if not ok then
+			unreadable += 1
+			continue
+		end
+		scanned += 1
+		local lineNo = 0
+		for line in string.gmatch(source .. "\n", "(.-)\r?\n") do
+			lineNo += 1
+			local hay = if caseSensitive then line else string.lower(line)
+			if string.find(hay, needle, 1, plain) then
+				table.insert(matches, {
+					path = inst:GetFullName(),
+					line = lineNo,
+					text = if #line > 240 then string.sub(line, 1, 240) .. "…" else line,
+				})
+				if #matches >= limit then
+					truncated = true
+					break
+				end
+			end
+		end
+		if truncated then
+			break
+		end
+		if scanned % 50 == 0 then
+			task.wait() -- keep Studio responsive on huge places
+		end
+	end
+
+	return HttpService:JSONEncode({
+		matches = matches,
+		count = #matches,
+		scriptsScanned = scanned,
+		unreadableScripts = unreadable,
+		truncated = truncated,
+	})
+end
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="40"><Properties><string name="Name">SetProperties</string><ProtectedString name="Source"><![CDATA[--!strict
+-- set_properties: set one or more properties on an instance.
+-- Set "Name" to rename; set "Parent" (Instance ref) to reparent/move.
+
+local HttpService = game:GetService("HttpService")
+
+local Root = script.Parent.Parent
+local Resolver = require(Root.Resolver)
+local Serialize = require(Root.Serialize)
+
+return function(args: any): string
+	local instance = Resolver.resolve(args.path)
+	if type(args.properties) ~= "table" then
+		error("Missing 'properties' table")
+	end
+
+	local set = {}
+	local errors: { [string]: string } = {}
+
+	for propName, rawValue in args.properties do
+		local ok, err = pcall(function()
+			(instance :: any)[propName] = Serialize.decode(rawValue)
+		end)
+		if ok then
+			table.insert(set, propName)
+		else
+			errors[propName] = tostring(err)
+		end
+	end
+
+	local result: any = {
+		path = instance:GetFullName(),
+		set = set,
+	}
+	if next(errors) then
+		result.errors = errors
+	end
+	return HttpService:JSONEncode(result)
+end
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="41"><Properties><string name="Name">SetScriptSource</string><ProtectedString name="Source"><![CDATA[--!strict
+-- set_script_source: replace a script's source. Prefers the live editor buffer
+-- (ScriptEditorService) so the change appears immediately in an open document.
+
+local ScriptEditorService = game:GetService("ScriptEditorService")
+
+local Root = script.Parent.Parent
+local Resolver = require(Root.Resolver)
+
+return function(args: any): string
+	local instance = Resolver.resolve(args.path)
+	if not instance:IsA("LuaSourceContainer") then
+		error(instance.ClassName .. " is not a script")
+	end
+
+	local source = args.source
+	if type(source) ~= "string" then
+		error("Missing 'source' string")
+	end
+
+	-- Preferred path: update the editor document (works whether or not it's open).
+	local ok, err = pcall(function()
+		ScriptEditorService:UpdateSourceAsync(instance, function()
+			return source
+		end)
+	end)
+
+	if not ok then
+		-- Fallback: assign Source directly.
+		local ok2, err2 = pcall(function()
+			(instance :: any).Source = source
+		end)
+		if not ok2 then
+			error(
+				"Failed to set source. When prompted, grant script-modification "
+					.. "permission, then retry. ("
+					.. tostring(err)
+					.. " / "
+					.. tostring(err2)
+					.. ")"
+			)
+		end
+	end
+
+	return string.format("Updated %s (%d characters).", instance:GetFullName(), #source)
+end
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="42"><Properties><string name="Name">SetSelection</string><ProtectedString name="Source"><![CDATA[--!strict
+-- set_selection: select instances in the Explorer.
+
+local Selection = game:GetService("Selection")
+
+local Root = script.Parent.Parent
+local Resolver = require(Root.Resolver)
+
+return function(args: any): string
+	local list = {}
+	for _, path in (args.paths or {}) :: { string } do
+		table.insert(list, Resolver.resolve(path))
+	end
+	Selection:Set(list)
+	return string.format("Selected %d instance(s).", #list)
+end
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="43"><Properties><string name="Name">UndoRedo</string><ProtectedString name="Source"><![CDATA[--!strict
+-- undo / redo: step Studio's change history.
+
+local ChangeHistoryService = game:GetService("ChangeHistoryService")
+
+local function step(redo: boolean, args: any): string
+	local steps = math.clamp(tonumber(args.steps) or 1, 1, 50)
+	local done = {}
+	for _ = 1, steps do
+		local can, name = if redo then ChangeHistoryService:GetCanRedo() else ChangeHistoryService:GetCanUndo()
+		if not can then
+			break
+		end
+		if redo then
+			ChangeHistoryService:Redo()
+		else
+			ChangeHistoryService:Undo()
+		end
+		table.insert(done, tostring(name))
+	end
+	if #done == 0 then
+		return "Nothing to " .. (if redo then "redo." else "undo.")
+	end
+	return (if redo then "Redid: " else "Undid: ") .. table.concat(done, ", ")
+end
+
+return {
+	undo = function(args: any): string
+		return step(false, args)
+	end,
+	redo = function(args: any): string
+		return step(true, args)
+	end,
+}
+]]></ProtectedString></Properties></Item>
+</Item>
+<Item class="ModuleScript" referent="45"><Properties><string name="Name">Transport</string><ProtectedString name="Source"><![CDATA[--!strict
+-- Long-poll transport. Repeatedly GETs /request; when the bridge hands back a
+-- command it runs the supplied handler and POSTs the result to /response.
+--
+-- The plugin can't accept connections, so it pulls work from the bridge:
+--   200 -> command body {id, args}; handle it, then poll again immediately
+--   423 -> nothing queued yet; poll again immediately (this is the long-poll idle)
+--   else -> bridge unreachable; back off, then retry
+
+local HttpService = game:GetService("HttpService")
+
+local Config = require(script.Parent.Config)
+local StudioInfo = require(script.Parent.StudioInfo)
+
+export type Message = { id: string, args: { [string]: any } }
+-- handler(message) -> success, responseText
+export type Handler = (Message) -> (boolean, string)
+
+export type Connection = {
+	stop: () -> (),
+	isRunning: () -> boolean,
+}
+
+local Transport = {}
+
+function Transport.request(method: string, url: string, body: any?, giveUpAfter: number?)
+	local done, ok, response = false, false, nil :: any
+	task.spawn(function()
+		local requestOk, result = pcall(function()
+			return HttpService:RequestAsync({
+				Url = url,
+				Method = method,
+				Headers = { ["Content-Type"] = "application/json" },
+				Body = if body then HttpService:JSONEncode(body) else nil,
+				Compress = Enum.HttpCompression.None,
+			})
+		end)
+		done, ok, response = true, requestOk, result
+	end)
+	-- Starting a playtest can swallow a request: it never returns, and this
+	-- window would stay silent forever (2026-12-24). Give up on it and poll again.
+	local deadline = os.clock() + (giveUpAfter or 60)
+	while not done and os.clock() < deadline do
+		task.wait()
+	end
+	if not done then
+		return false, "request never returned" :: any
+	end
+	return ok, response
+end
+
+function Transport.start(handler: Handler): Connection
+	local running = true
+	-- The query string tells the bridge which Studio/place this is (multi-Studio
+	-- routing). Rebuilt every poll because the place can be published mid-session.
+	local function requestUrl(): string
+		return Config.URL .. Config.REQUEST_ENDPOINT .. "?studio=" .. StudioInfo.studioId .. "&info=" .. StudioInfo.encoded()
+	end
+	local responseUrl = Config.URL .. Config.RESPONSE_ENDPOINT
+	local failures = 0
+	local hintShown = false
+
+	task.spawn(function()
+		while running do
+			local ok, response = Transport.request("GET", requestUrl())
+
+			if ok and response and response.StatusCode == 200 and response.Success then
+				failures = 0
+				hintShown = false
+
+				local decodeOk, message = pcall(function()
+					return HttpService:JSONDecode(response.Body)
+				end)
+
+				if decodeOk and type(message) == "table" and message.id then
+					local success, result = handler(message)
+					if running then
+						Transport.request("POST", responseUrl, {
+							id = message.id,
+							success = success,
+							response = result,
+						})
+					end
+				end
+				-- loop immediately for the next command
+			elseif ok and response and response.StatusCode == 423 then
+				-- idle long-poll returned empty; poll again right away
+				failures = 0
+				hintShown = false
+			else
+				failures += 1
+				if failures == 3 then
+					-- Surface the real reason once, so a broken setup is diagnosable from Output.
+					warn("[Claude Bridge] Poll failed: " .. (if ok and response then "HTTP " .. tostring(response.StatusCode) else tostring(response)))
+				end
+				if failures >= Config.HINT_AFTER_FAILURES and not hintShown then
+					hintShown = true
+					warn(
+						"[Claude Bridge] No connection to Claude Code for ~"
+							.. tostring(Config.HINT_AFTER_FAILURES)
+							.. "s. (A brief drop right after a playtest is normal and "
+							.. "reconnects on its own.) If it persists, make sure Claude Code "
+							.. "is open — it launches the bridge."
+					)
+				end
+				task.wait(Config.POLL_BACKOFF)
+			end
+		end
+	end)
+
+	return {
+		stop = function()
+			running = false
+		end,
+		isRunning = function()
+			return running
+		end,
+	}
+end
+
+return Transport
+]]></ProtectedString></Properties></Item>
+</Item>
+</roblox>

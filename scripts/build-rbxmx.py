@@ -1,7 +1,7 @@
-"""Builds the Studio plugin without Rojo (the Windows PC has none): plugin/src -> release/TaruTools-<version>.rbxmx
+"""Builds the Studio plugin without Rojo: plugin/src -> release/TaruTools.rbxmx (what the installers copy; commit it with every plugin change)
 python scripts/build-rbxmx.py          build, then read it back and compare every script with the source
 python scripts/build-rbxmx.py check    compare the installed plugin with the source, writes nothing"""
-import os, re, sys
+import os, sys
 import xml.etree.ElementTree as ET
 
 Root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -69,8 +69,7 @@ def Compare(path, text):
 Text = '<roblox version="4">\n' + Tree(Src, "TaruTools", [0]) + "</roblox>\n"
 if sys.argv[1:] == ["check"]:
     sys.exit(not Compare(os.path.expandvars(r"%LOCALAPPDATA%\Roblox\Plugins\TaruTools.rbxmx"), Text))
-Version = re.search(r'VERSION = "([\d.]+)"', Read(os.path.join(Src, "Config.luau")))[1]
-Out = os.path.join(Root, "release", f"TaruTools-{Version}.rbxmx")
+Out = os.path.join(Root, "release", "TaruTools.rbxmx")
 with open(Out, "w", encoding="utf8", newline="\n") as f:
     f.write(Text)
 sys.exit(not Compare(Out, Text))

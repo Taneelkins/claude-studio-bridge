@@ -11,7 +11,7 @@
   on crash) so the Studio connection stays up across chats.
 
   Prereqs: Node.js on PATH (https://nodejs.org). No Rojo needed (the plugin is
-  shipped prebuilt in release\TaruTools.rbxm).
+  shipped prebuilt in release\TaruTools.rbxmx).
 #>
 $ErrorActionPreference = "Stop"
 
@@ -32,13 +32,15 @@ Push-Location $Bridge
 try { npm install; npm run build } finally { Pop-Location }
 if (-not (Test-Path $Entry)) { throw "Build failed: $Entry missing" }
 
-# --- Install the plugin (prebuilt .rbxm, no Rojo) ---
+# --- Install the plugin (prebuilt, no Rojo) ---
 $PluginsDir = Join-Path $env:LOCALAPPDATA "Roblox\Plugins"
 New-Item -ItemType Directory -Force -Path $PluginsDir | Out-Null
-$Rbxm = Join-Path $Root "release\TaruTools.rbxm"
-if (-not (Test-Path $Rbxm)) { throw "Prebuilt plugin missing: $Rbxm" }
-Copy-Item $Rbxm (Join-Path $PluginsDir "TaruTools.rbxm") -Force
-Write-Host "Plugin installed -> $PluginsDir\TaruTools.rbxm"
+$Plugin = Join-Path $Root "release\TaruTools.rbxmx"
+if (-not (Test-Path $Plugin)) { throw "Prebuilt plugin missing: $Plugin" }
+# Older installs used the .rbxm name; with both files there, Studio would load the plugin twice
+Remove-Item (Join-Path $PluginsDir "TaruTools.rbxm") -Force -ErrorAction SilentlyContinue
+Copy-Item $Plugin (Join-Path $PluginsDir "TaruTools.rbxmx") -Force
+Write-Host "Plugin installed -> $PluginsDir\TaruTools.rbxmx"
 
 # --- Register the MCP server (safe JSON merge via Node) ---
 & $Node (Join-Path $Root "scripts\register-mcp.mjs") $Entry
