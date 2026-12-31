@@ -17,6 +17,7 @@ import { decodePng, isPng } from "./png.js";
 import {
   addAsset,
   loadAssets,
+  apiKeyFor,
   loadConfig,
   updateAsset,
   type AssetRecord,
@@ -214,7 +215,7 @@ export async function uploadAsset(args: UploadArgs, ctx: StudioCtx): Promise<str
     }
   }
 
-  const { apiKey } = loadConfig();
+  const apiKey = apiKeyFor(creator);
   let rec: AssetRecord;
 
   if (apiKey) {
@@ -278,8 +279,8 @@ export async function uploadAsset(args: UploadArgs, ctx: StudioCtx): Promise<str
 }
 
 export async function assetStatus(assetId: string, ctx: StudioCtx): Promise<string> {
-  const { apiKey } = loadConfig();
   const known = loadAssets().find((a) => a.assetId === assetId || a.imageId === assetId);
+  const apiKey = apiKeyFor(known?.creator);
   const parts: string[] = [];
   if (known) parts.push(`Ledger: ${JSON.stringify(known)}`);
   if (apiKey) {

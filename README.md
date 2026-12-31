@@ -109,6 +109,9 @@ group-owned assets. Identical files are de-duplicated, and every upload is logge
    node scripts/set-api-key.mjs
    ```
    The key is stored in `~/.claude-studio-bridge/config.json` (chmod 600), not in the repo.
+
+   If you upload for more than one group, add `--group <id>` to save a key just for that group.
+   Uploads use the owner's own key when there is one, otherwise the default key.
 2. **No key:** PNG images up to 1024×1024 still upload *through Studio*
    (EditableImage + `AssetService:CreateAssetAsync`, as the logged-in Studio account).
    `publish_model` also needs no key.
