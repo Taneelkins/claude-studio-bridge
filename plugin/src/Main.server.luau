@@ -16,14 +16,35 @@ PluginRef.plugin = plugin
 -- Only the edit-mode instance owns the bridge connection. In a play/run
 -- DataModel this instance just watches (on the server) for a stop signal sent
 -- from edit mode, so play_control mode=stop can end the session.
-if RunService:IsRunning() then
+--
+-- A "Server Only" test loads its plugins a moment BEFORE it starts running, so
+-- IsRunning() alone says "edit" there. That made the test's own copy connect to
+-- the bridge, delete the test runner and never watch for the stop signal: a test
+-- nobody could end (2026-12-24). loadstring only works for plugins in edit mode.
+local function isEditCopy(): boolean
+	if RunService:IsRunning() or not RunService:IsEdit() then
+		return false
+	end
+	return (pcall(function()
+		return (loadstring :: any)("return 1")
+	end))
+end
+
+if not isEditCopy() then
 	if RunService:IsServer() then
 		task.spawn(PlayMode.monitorForStop)
 	end
 	return
 end
 
-pcall(PlayMode.cleanup)
+-- Second safety: look again after the copy has had time to start running.
+task.delay(4, function()
+	if RunService:IsRunning() then
+		task.spawn(PlayMode.monitorForStop)
+	elseif isEditCopy() then
+		pcall(PlayMode.cleanup)
+	end
+end)
 
 local DISABLED_SETTING = "ClaudeBridgeDisabled"
 
@@ -82,6 +103,10 @@ end
 
 button.Click:Connect(function()
 	setConnected(connection == nil)
+end)
+
+task.spawn(PlayMode.heartbeat, function()
+	return connection ~= nil and connection.isListening()
 end)
 
 -- Auto-connect on load unless the user previously turned it off.

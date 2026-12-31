@@ -1,11 +1,11 @@
 --!strict
 -- Connection settings for the Claude bridge.
--- 127.0.0.1 (not "localhost") avoids IPv6/IPv4 resolution mismatches with the
--- Node bridge, which binds 127.0.0.1.
+-- "localhost", not 127.0.0.1: Roblox HttpService now refuses literal private/reserved
+-- IPs ("Request to private/reserved IP addresses is not allowed", 2026-12-21).
 
 return {
-	VERSION = "2.0.0",
-	URL = "http://127.0.0.1:44755",
+	VERSION = "2.0.2",
+	URL = "http://localhost:44755",
 	REQUEST_ENDPOINT = "/request",
 	RESPONSE_ENDPOINT = "/response",
 

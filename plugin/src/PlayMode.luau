@@ -22,6 +22,14 @@ local PlayMode = {}
 
 local TEST_SCRIPT_NAME = "ClaudeBridgeTestRunner"
 local STOP_FLAG = "ClaudeBridge_StopPlaySignal"
+-- The edit window writes the time here every few seconds. If that stops while a
+-- test WE started is running, nobody can end the test any more: it ends itself.
+local ALIVE_KEY = "ClaudeBridge_EditAlive"
+local STARTED_KEY = "ClaudeBridge_StartedByClaude"
+local SILENT_FOR = 90
+
+-- True while a session this plugin started is open (edit mode only).
+local active = false
 
 -- Builds the in-game runner. `code` is concatenated as raw text between literal
 -- chunks (not embedded inside a string literal), so it can contain any chars.
@@ -119,7 +127,9 @@ end
 
 -- a runner left behind when the bridge dropped mid-test: clear it when the plugin starts in edit mode
 function PlayMode.cleanup()
-	removeTestScript()
+	if not active then
+		removeTestScript()
+	end
 end
 
 -- Runs `code` in a fresh play session, returning the captured result as JSON.
@@ -147,6 +157,15 @@ function PlayMode.runScript(code: string, timeout: number, mode: string): string
 	end
 	runner.Parent = ServerScriptService
 
+	-- The runner ends the test itself. If it can't, send the stop signal too.
+	active = true
+	local done = false
+	task.delay(timeout + 15, function()
+		if not done then
+			PlayMode.signalStop()
+		end
+	end)
+
 	local ok, result = pcall(function()
 		if mode == "run_server" then
 			return StudioTestService:ExecuteRunModeAsync({})
@@ -155,6 +174,8 @@ function PlayMode.runScript(code: string, timeout: number, mode: string): string
 		end
 	end)
 
+	done = true
+	active = false
 	removeTestScript()
 
 	if not ok then
@@ -172,7 +193,10 @@ end
 -- as "started". An immediate return means starting failed.
 function PlayMode.start(mode: string): string
 	local immediate: any = nil
+	local wasActive = active
+	PlayMode.markStarted()
 	task.spawn(function()
+		active = true
 		local ok, res = pcall(function()
 			if mode == "run_server" then
 				return StudioTestService:ExecuteRunModeAsync({})
@@ -180,6 +204,7 @@ function PlayMode.start(mode: string): string
 				return StudioTestService:ExecutePlayModeAsync({})
 			end
 		end)
+		active = wasActive
 		immediate = { ok = ok, res = res }
 	end)
 
@@ -194,6 +219,25 @@ function PlayMode.start(mode: string): string
 	return string.format("Started %s. Use play_control mode=stop to end it.", mode)
 end
 
+function PlayMode.markStarted()
+	local plugin = PluginRef.plugin
+	if plugin then
+		plugin:SetSetting(ALIVE_KEY, os.time())
+		plugin:SetSetting(STARTED_KEY, os.time())
+	end
+end
+
+-- Runs in the edit window for as long as the plugin is loaded.
+function PlayMode.heartbeat(isListening: () -> boolean)
+	local plugin = PluginRef.plugin
+	while plugin do
+		if active and isListening() then
+			plugin:SetSetting(ALIVE_KEY, os.time())
+		end
+		task.wait(10)
+	end
+end
+
 function PlayMode.signalStop()
 	local plugin = PluginRef.plugin
 	if plugin then
@@ -202,9 +246,18 @@ function PlayMode.signalStop()
 end
 
 function PlayMode.stopAndWait(): string
+	local mine = active
 	PlayMode.signalStop()
 	task.wait(1.2)
-	return "Sent stop signal to the play session."
+	if not mine then
+		return "Sent stop signal to the play session."
+	end
+	local waited = 0
+	while active and waited < 10 do
+		task.wait(0.25)
+		waited += 0.25
+	end
+	return "Sent stop signal to the play session. " .. (if active then "IT HAS NOT ENDED YET." else "It has ended.")
 end
 
 -- Runs in the play-mode SERVER DataModel: watches for the edit-mode stop signal.
@@ -214,14 +267,33 @@ function PlayMode.monitorForStop()
 		return
 	end
 	plugin:SetSetting(STOP_FLAG, false)
+	-- the plugin can load before the test runs: wait for it, or this loop would end at once
+	local loaded = os.clock()
+	while not RunService:IsRunning() and os.clock() - loaded < 60 do
+		task.wait(0.1)
+	end
 	local Players = game:GetService("Players")
 	local hadPlayer, emptySince = false, nil
+	-- only tests started through the bridge, never one the user started by hand
+	local startedAt = plugin:GetSetting(STARTED_KEY)
+	local ours = type(startedAt) == "number" and os.time() - startedAt < 60
+	plugin:SetSetting(STARTED_KEY, 0)
 	while RunService:IsRunning() do
 		if plugin:GetSetting(STOP_FLAG) then
 			plugin:SetSetting(STOP_FLAG, false)
 			pcall(function()
 				StudioTestService:EndTest({ stoppedByClaude = true })
 			end)
+		end
+		if ours then
+			local alive = plugin:GetSetting(ALIVE_KEY)
+			if type(alive) == "number" and os.time() - alive > SILENT_FOR then
+				warn("[Claude Bridge] The edit window went silent: ending this test.")
+				pcall(function()
+					StudioTestService:EndTest({ endedBecause = "edit window went silent" })
+				end)
+				ours = false
+			end
 		end
 		-- the play window closed / disconnected but this server lived on: end it, or Studio refuses every new test
 		if #Players:GetPlayers() > 0 then

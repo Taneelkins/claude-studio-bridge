@@ -19,20 +19,36 @@ export type Handler = (Message) -> (boolean, string)
 export type Connection = {
 	stop: () -> (),
 	isRunning: () -> boolean,
+	-- false when the loop has been stuck on one request for too long
+	isListening: () -> boolean,
 }
 
 local Transport = {}
 
-local function httpRequest(method: string, url: string, body: any?)
-	return pcall(function()
-		return HttpService:RequestAsync({
-			Url = url,
-			Method = method,
-			Headers = { ["Content-Type"] = "application/json" },
-			Body = if body then HttpService:JSONEncode(body) else nil,
-			Compress = Enum.HttpCompression.None,
-		})
+local function httpRequest(method: string, url: string, body: any?, giveUpAfter: number?)
+	local done, ok, response = false, false, nil :: any
+	task.spawn(function()
+		local requestOk, result = pcall(function()
+			return HttpService:RequestAsync({
+				Url = url,
+				Method = method,
+				Headers = { ["Content-Type"] = "application/json" },
+				Body = if body then HttpService:JSONEncode(body) else nil,
+				Compress = Enum.HttpCompression.None,
+			})
+		end)
+		done, ok, response = true, requestOk, result
 	end)
+	-- Starting a playtest can swallow a request: it never returns, and this
+	-- window would stay silent forever (2026-12-24). Give up on it and poll again.
+	local deadline = os.clock() + (giveUpAfter or 60)
+	while not done and os.clock() < deadline do
+		task.wait()
+	end
+	if not done then
+		return false, "request never returned" :: any
+	end
+	return ok, response
 end
 
 function Transport.start(handler: Handler): Connection
@@ -45,10 +61,13 @@ function Transport.start(handler: Handler): Connection
 	local responseUrl = Config.URL .. Config.RESPONSE_ENDPOINT
 	local failures = 0
 	local hintShown = false
+	local pollingSince: number? = nil
 
 	task.spawn(function()
 		while running do
+			pollingSince = os.clock()
 			local ok, response = httpRequest("GET", requestUrl())
+			pollingSince = nil
 
 			if ok and response and response.StatusCode == 200 and response.Success then
 				failures = 0
@@ -100,6 +119,9 @@ function Transport.start(handler: Handler): Connection
 		end,
 		isRunning = function()
 			return running
+		end,
+		isListening = function()
+			return running and (pollingSince == nil or os.clock() - pollingSince < 70)
 		end,
 	}
 end
