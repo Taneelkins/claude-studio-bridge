@@ -19,13 +19,11 @@ export type Handler = (Message) -> (boolean, string)
 export type Connection = {
 	stop: () -> (),
 	isRunning: () -> boolean,
-	-- false when the loop has been stuck on one request for too long
-	isListening: () -> boolean,
 }
 
 local Transport = {}
 
-local function httpRequest(method: string, url: string, body: any?, giveUpAfter: number?)
+function Transport.request(method: string, url: string, body: any?, giveUpAfter: number?)
 	local done, ok, response = false, false, nil :: any
 	task.spawn(function()
 		local requestOk, result = pcall(function()
@@ -61,13 +59,10 @@ function Transport.start(handler: Handler): Connection
 	local responseUrl = Config.URL .. Config.RESPONSE_ENDPOINT
 	local failures = 0
 	local hintShown = false
-	local pollingSince: number? = nil
 
 	task.spawn(function()
 		while running do
-			pollingSince = os.clock()
-			local ok, response = httpRequest("GET", requestUrl())
-			pollingSince = nil
+			local ok, response = Transport.request("GET", requestUrl())
 
 			if ok and response and response.StatusCode == 200 and response.Success then
 				failures = 0
@@ -80,7 +75,7 @@ function Transport.start(handler: Handler): Connection
 				if decodeOk and type(message) == "table" and message.id then
 					local success, result = handler(message)
 					if running then
-						httpRequest("POST", responseUrl, {
+						Transport.request("POST", responseUrl, {
 							id = message.id,
 							success = success,
 							response = result,
@@ -119,9 +114,6 @@ function Transport.start(handler: Handler): Connection
 		end,
 		isRunning = function()
 			return running
-		end,
-		isListening = function()
-			return running and (pollingSince == nil or os.clock() - pollingSince < 70)
 		end,
 	}
 end

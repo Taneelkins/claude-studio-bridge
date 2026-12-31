@@ -4,10 +4,11 @@
 -- IPs ("Request to private/reserved IP addresses is not allowed", 2026-12-21).
 
 return {
-	VERSION = "2.0.2",
+	VERSION = "2.0.3",
 	URL = "http://localhost:44755",
 	REQUEST_ENDPOINT = "/request",
 	RESPONSE_ENDPOINT = "/response",
+	STUDIOS_ENDPOINT = "/studios",
 
 	-- Seconds to wait before retrying after the bridge is unreachable.
 	POLL_BACKOFF = 1,

@@ -105,10 +105,6 @@ button.Click:Connect(function()
 	setConnected(connection == nil)
 end)
 
-task.spawn(PlayMode.heartbeat, function()
-	return connection ~= nil and connection.isListening()
-end)
-
 -- Auto-connect on load unless the user previously turned it off.
 if not plugin:GetSetting(DISABLED_SETTING) then
 	setConnected(true)

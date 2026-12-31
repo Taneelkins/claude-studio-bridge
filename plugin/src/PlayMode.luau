@@ -16,17 +16,23 @@ local RunService = game:GetService("RunService")
 local ServerScriptService = game:GetService("ServerScriptService")
 local StudioTestService = game:GetService("StudioTestService")
 
+local Config = require(script.Parent.Config)
 local PluginRef = require(script.Parent.PluginRef)
+local StudioInfo = require(script.Parent.StudioInfo)
+local Transport = require(script.Parent.Transport)
 
 local PlayMode = {}
 
 local TEST_SCRIPT_NAME = "ClaudeBridgeTestRunner"
 local STOP_FLAG = "ClaudeBridge_StopPlaySignal"
--- The edit window writes the time here every few seconds. If that stops while a
--- test WE started is running, nobody can end the test any more: it ends itself.
-local ALIVE_KEY = "ClaudeBridge_EditAlive"
+-- Written once when a test starts: when, and which edit window started it.
 local STARTED_KEY = "ClaudeBridge_StartedByClaude"
-local SILENT_FOR = 90
+-- If that edit window stops answering while its test runs, nobody can end the test
+-- any more: it ends itself. The test asks the bridge, which sees every window poll.
+-- Never use SetSetting as a sign of life: each call saves to disk and froze the
+-- picture for 12 to 18 ms, every 10 s, in every speed test (2026-12-30).
+local ASK_EVERY = 10
+local SILENT_FOR = 120
 
 -- True while a session this plugin started is open (edit mode only).
 local active = false
@@ -222,19 +228,51 @@ end
 function PlayMode.markStarted()
 	local plugin = PluginRef.plugin
 	if plugin then
-		plugin:SetSetting(ALIVE_KEY, os.time())
-		plugin:SetSetting(STARTED_KEY, os.time())
+		plugin:SetSetting(STARTED_KEY, { at = os.time(), studio = StudioInfo.studioId })
 	end
 end
 
--- Runs in the edit window for as long as the plugin is loaded.
-function PlayMode.heartbeat(isListening: () -> boolean)
-	local plugin = PluginRef.plugin
-	while plugin do
-		if active and isListening() then
-			plugin:SetSetting(ALIVE_KEY, os.time())
+-- Does the edit window still answer? nil = the bridge itself can't be reached.
+local function editWindowAnswers(studioId: string): boolean?
+	local ok, response = Transport.request("GET", Config.URL .. Config.STUDIOS_ENDPOINT, nil, 15)
+	if not ok or not response or not response.Success then
+		return nil
+	end
+	local decoded, body = pcall(HttpService.JSONDecode, HttpService, response.Body)
+	if not decoded or type(body) ~= "table" or type(body.studios) ~= "table" then
+		return nil
+	end
+	for _, studio in body.studios do
+		if studio.studioId == studioId then
+			return studio.connected == true
 		end
-		task.wait(10)
+	end
+	return false
+end
+
+-- Runs in the play-mode SERVER DataModel, only for tests started through the bridge.
+local function endWhenEditWindowIsSilent(studioId: string)
+	local lastAnswer = os.clock()
+	local reachedBridge = false
+	while RunService:IsRunning() do
+		local answers = editWindowAnswers(studioId)
+		if answers ~= nil then
+			reachedBridge = true
+		elseif not reachedBridge and os.clock() - lastAnswer > SILENT_FOR then
+			-- never got through once: that says nothing about the edit window
+			warn("[Claude Bridge] This test can't reach the bridge, so it won't end itself if the edit window goes silent.")
+			return
+		end
+		if answers then
+			lastAnswer = os.clock()
+		elseif reachedBridge and os.clock() - lastAnswer > SILENT_FOR then
+			warn("[Claude Bridge] The edit window went silent: ending this test.")
+			pcall(function()
+				StudioTestService:EndTest({ endedBecause = "edit window went silent" })
+			end)
+			return
+		end
+		task.wait(ASK_EVERY)
 	end
 end
 
@@ -275,25 +313,17 @@ function PlayMode.monitorForStop()
 	local Players = game:GetService("Players")
 	local hadPlayer, emptySince = false, nil
 	-- only tests started through the bridge, never one the user started by hand
-	local startedAt = plugin:GetSetting(STARTED_KEY)
-	local ours = type(startedAt) == "number" and os.time() - startedAt < 60
+	local started = plugin:GetSetting(STARTED_KEY)
 	plugin:SetSetting(STARTED_KEY, 0)
+	if type(started) == "table" and type(started.at) == "number" and os.time() - started.at < 60 then
+		task.spawn(endWhenEditWindowIsSilent, started.studio)
+	end
 	while RunService:IsRunning() do
 		if plugin:GetSetting(STOP_FLAG) then
 			plugin:SetSetting(STOP_FLAG, false)
 			pcall(function()
 				StudioTestService:EndTest({ stoppedByClaude = true })
 			end)
-		end
-		if ours then
-			local alive = plugin:GetSetting(ALIVE_KEY)
-			if type(alive) == "number" and os.time() - alive > SILENT_FOR then
-				warn("[Claude Bridge] The edit window went silent: ending this test.")
-				pcall(function()
-					StudioTestService:EndTest({ endedBecause = "edit window went silent" })
-				end)
-				ours = false
-			end
 		end
 		-- the play window closed / disconnected but this server lived on: end it, or Studio refuses every new test
 		if #Players:GetPlayers() > 0 then
