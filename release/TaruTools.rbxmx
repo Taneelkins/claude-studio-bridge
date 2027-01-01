@@ -72,7 +72,7 @@ return AssetUtil
 -- IPs ("Request to private/reserved IP addresses is not allowed", 2026-12-21).
 
 return {
-	VERSION = "2.0.3",
+	VERSION = "2.0.4",
 	URL = "http://localhost:44755",
 	REQUEST_ENDPOINT = "/request",
 	RESPONSE_ENDPOINT = "/response",
@@ -913,6 +913,7 @@ export type Options = {
 	ArmsOn: number,
 	LegsOn: number,
 	Mirror: number,
+	Clearance: number,
 }
 
 export type Report = {
@@ -946,6 +947,7 @@ type Limb = {
 	Lower: string,
 	Tip: string,
 	Leg: boolean,
+	Side: number,
 	Mid: Segment,
 	End: Segment,
 }
@@ -980,6 +982,7 @@ AnimationConverter.Defaults = {
 	ArmsOn = 1,
 	LegsOn = 1,
 	Mirror = 0,
+	Clearance = 1,
 }
 
 local EasingFromPrevious = true
@@ -987,6 +990,8 @@ local SimRate = 120
 local WarmupPasses = 3
 local Frequency = 20
 local Damping = 0.55
+local SpeedCeiling = 7
+local DriveLimit = 150
 
 local Flip = CFrame.new(0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 1, 0)
 local RightSide = CFrame.new(0, 0, 0, 0, 0, 1, 0, 1, 0, -1, 0, 0)
@@ -998,10 +1003,37 @@ local LegMid: Segment = { Rest = -0.05, Speed = -0.03, Gain = 1.4, Min = -2.5, M
 local LegEnd: Segment = { Rest = 0, Speed = 0, Gain = 0.4, Min = -0.5, Max = 0.5 }
 
 local Limbs: { Limb } = {
-	{ Pose = "Right Arm", Joint = RightSide, Upper = "RightUpperArm", Lower = "RightLowerArm", Tip = "RightHand", Leg = false, Mid = ArmMid, End = ArmEnd },
-	{ Pose = "Left Arm", Joint = LeftSide, Upper = "LeftUpperArm", Lower = "LeftLowerArm", Tip = "LeftHand", Leg = false, Mid = ArmMid, End = ArmEnd },
-	{ Pose = "Right Leg", Joint = RightSide, Upper = "RightUpperLeg", Lower = "RightLowerLeg", Tip = "RightFoot", Leg = true, Mid = LegMid, End = LegEnd },
-	{ Pose = "Left Leg", Joint = LeftSide, Upper = "LeftUpperLeg", Lower = "LeftLowerLeg", Tip = "LeftFoot", Leg = true, Mid = LegMid, End = LegEnd },
+	{ Pose = "Right Arm", Side = 1, Joint = RightSide, Upper = "RightUpperArm", Lower = "RightLowerArm", Tip = "RightHand", Leg = false, Mid = ArmMid, End = ArmEnd },
+	{ Pose = "Left Arm", Side = -1, Joint = LeftSide, Upper = "LeftUpperArm", Lower = "LeftLowerArm", Tip = "LeftHand", Leg = false, Mid = ArmMid, End = ArmEnd },
+	{ Pose = "Right Leg", Side = 1, Joint = RightSide, Upper = "RightUpperLeg", Lower = "RightLowerLeg", Tip = "RightFoot", Leg = true, Mid = LegMid, End = LegEnd },
+	{ Pose = "Left Leg", Side = -1, Joint = LeftSide, Upper = "LeftUpperLeg", Lower = "LeftLowerLeg", Tip = "LeftFoot", Leg = true, Mid = LegMid, End = LegEnd },
+}
+
+local BodyPoses: { [string]: boolean } = {
+	HumanoidRootPart = true,
+	Torso = true,
+	Head = true,
+	["Right Arm"] = true,
+	["Left Arm"] = true,
+	["Right Leg"] = true,
+	["Left Leg"] = true,
+}
+
+local CarryParent: { [string]: string } = {
+	["Right Arm"] = "RightHand",
+	["Left Arm"] = "LeftHand",
+	["Right Leg"] = "RightFoot",
+	["Left Leg"] = "LeftFoot",
+	Torso = "UpperTorso",
+	Head = "Head",
+	HumanoidRootPart = "HumanoidRootPart",
+}
+
+local MirrorName: { [string]: string } = {
+	RightHand = "LeftHand",
+	LeftHand = "RightHand",
+	RightFoot = "LeftFoot",
+	LeftFoot = "RightFoot",
 }
 
 local StyleMap: { [string]: Enum.EasingStyle } = {
@@ -1159,18 +1191,107 @@ local function Track(tracker: Tracker, world: CFrame, dt: number): (number, numb
 	return drive, tracker.Speed
 end
 
-local function Advance(state: Spring, segment: Segment, drive: number, speed: number, amount: number, dt: number, restScale: number, gainScale: number)
-	local target = math.clamp((segment.Rest * restScale + segment.Speed * speed) * amount, segment.Min, segment.Max)
+local ElbowOffset = Vector3.new(0.5, -0.78, 0)
+local HandOffset = Vector3.new(0, -1.09, 0)
+local ShoulderPivot = Vector3.new(0.97, 0.6, 0)
+local HeadCenter = Vector3.new(0, 1.42, 0)
+local HeadClearance = 1.05
+local HeadFaces = {
+	{ Normal = Vector3.new(1, 0, 0), Bias = 1 },
+	{ Normal = Vector3.new(-1, 0, 0), Bias = 1 },
+	{ Normal = Vector3.new(0, 1, 0), Bias = 1 },
+	{ Normal = Vector3.new(0, -1, 0), Bias = 1 },
+	{ Normal = Vector3.new(0, 0, 1), Bias = 1 },
+	{ Normal = Vector3.new(0, 0, -1), Bias = 1.35 },
+}
+
+local function HandZ(upperWorld: CFrame, flex: number, side: number): number
+	local elbow = upperWorld:VectorToWorldSpace(Vector3.new(ElbowOffset.X * side, ElbowOffset.Y, 0))
+	local hand = elbow + (upperWorld * CFrame.Angles(flex, 0, 0)):VectorToWorldSpace(HandOffset)
+	return hand.Z
+end
+
+local function ElbowCap(upperWorld: CFrame, maxFlex: number, side: number): number
+	local ceiling = math.max(HandZ(upperWorld, 0, side), -0.15)
+	local cap = 0
+	local angle = 0.05
+	while angle <= maxFlex do
+		if HandZ(upperWorld, angle, side) > ceiling then
+			break
+		end
+		cap = angle
+		angle += 0.05
+	end
+	return cap
+end
+
+local function ClearHead(upper: CFrame, flex: number, side: number, clearance: number): CFrame
+	if clearance <= 0 then
+		return upper
+	end
+	local radius = HeadClearance * clearance
+	local pivot = Vector3.new(ShoulderPivot.X * side, ShoulderPivot.Y, 0)
+	local offset = Vector3.new(ElbowOffset.X * side, ElbowOffset.Y, 0)
+	local current = upper
+	for _ = 1, 10 do
+		local lower = current * CFrame.Angles(flex, 0, 0)
+		local elbow = pivot + current:VectorToWorldSpace(offset)
+		local points = {
+			pivot + current:VectorToWorldSpace(offset * 0.5),
+			elbow,
+			elbow + lower:VectorToWorldSpace(Vector3.new(0, -0.4, 0)),
+			elbow + lower:VectorToWorldSpace(Vector3.new(0, -0.8, 0)),
+			elbow + lower:VectorToWorldSpace(HandOffset),
+		}
+		local worstPush, worstArm = Vector3.zero, Vector3.zero
+		for _, point in points do
+			local away = point - HeadCenter
+			local reach = math.max(math.abs(away.X), math.abs(away.Y), math.abs(away.Z))
+			if reach < radius then
+				local blend, weight, travel = Vector3.zero, 0, 0
+				for _, face in HeadFaces do
+					local distance = radius - face.Normal:Dot(away)
+					local share = math.exp(-distance * face.Bias / 0.15)
+					blend += face.Normal * share
+					weight += share
+					travel += distance * share
+				end
+				if weight > 0 and blend.Magnitude > 1e-6 then
+					local depth = travel / weight
+					if depth > worstPush.Magnitude then
+						worstPush = blend.Unit * depth
+						worstArm = point - pivot
+					end
+				end
+			end
+		end
+		if worstPush.Magnitude < 0.01 or worstArm.Magnitude < 0.2 then
+			break
+		end
+		local spin = worstArm:Cross(worstPush) / worstArm:Dot(worstArm)
+		local angle = spin.Magnitude
+		if angle < 1e-4 then
+			break
+		end
+		current = CFrame.fromAxisAngle(spin.Unit, math.min(angle, 0.6)) * current
+	end
+	return current
+end
+
+local function Advance(state: Spring, segment: Segment, drive: number, speed: number, amount: number, dt: number, restScale: number, gainScale: number, cap: number?)
+	local maxAngle = if cap then math.min(segment.Max, cap) else segment.Max
+	local target = math.clamp((segment.Rest * restScale + segment.Speed * math.min(speed, SpeedCeiling)) * amount, segment.Min, maxAngle)
+	local pushed = DriveLimit * math.tanh(drive / DriveLimit)
 	local acceleration = -Frequency * Frequency * (state.Angle - target)
 		- 2 * Damping * Frequency * state.Velocity
-		- segment.Gain * gainScale * amount * drive
+		- segment.Gain * gainScale * amount * pushed
 	state.Velocity += acceleration * dt
 	state.Angle += state.Velocity * dt
 	if state.Angle < segment.Min then
 		state.Angle = segment.Min
 		state.Velocity = math.max(state.Velocity, 0)
-	elseif state.Angle > segment.Max then
-		state.Angle = segment.Max
+	elseif state.Angle > maxAngle then
+		state.Angle = maxAngle
 		state.Velocity = math.min(state.Velocity, 0)
 	end
 end
@@ -1202,7 +1323,7 @@ local function Simulate(tracks: { [string]: { Key } }, length: number, loop: boo
 				local amount = options.Secondary * (if limb.Leg then options.LegsOn else options.ArmsOn)
 				local upperWorld = frame.TorsoRot * data.Local
 				local drive, speed = Track(state.Upper, upperWorld, dt)
-				Advance(state.Mid, limb.Mid, drive, speed, amount, dt, options.RestBend, 1)
+				Advance(state.Mid, limb.Mid, drive, speed, amount, dt, options.RestBend, 1, if limb.Leg then nil else ElbowCap(upperWorld, limb.Mid.Max, limb.Side))
 				local lowerWorld = upperWorld * CFrame.Angles(state.Mid.Angle, 0, 0)
 				local tipDrive = Track(state.Lower, lowerWorld, dt)
 				Advance(state.End, limb.End, tipDrive, 0, amount, dt, 1, options.TipFollow)
@@ -1390,6 +1511,25 @@ local function Inspect(entries: { Entry }, loop: boolean): { string }
 	return warnings
 end
 
+local function FindExtras(keyframes: { Keyframe }, mirror: boolean): { { Name: string, Parent: string } }
+	local extras: { { Name: string, Parent: string } } = {}
+	local seen: { [string]: boolean } = {}
+	for _, keyframe in keyframes do
+		for _, descendant in keyframe:GetDescendants() do
+			if descendant:IsA("Pose") and not BodyPoses[descendant.Name] and not seen[descendant.Name] then
+				seen[descendant.Name] = true
+				local parentName = if descendant.Parent then descendant.Parent.Name else "HumanoidRootPart"
+				local mapped = CarryParent[parentName] or parentName
+				if mirror then
+					mapped = MirrorName[mapped] or mapped
+				end
+				table.insert(extras, { Name = descendant.Name, Parent = mapped })
+			end
+		end
+	end
+	return extras
+end
+
 AnimationConverter.Collect = Collect
 AnimationConverter.Sample = Sample
 
@@ -1417,6 +1557,7 @@ function AnimationConverter.Convert(source: KeyframeSequence, given: Options?): 
 	local mirror = options.Mirror > 0.5
 	local entries = Timeline(keyframes, length, math.max(options.Fps, 1))
 	local recorded, steps = Simulate(tracks, length, source.Loop, options)
+	local extras = FindExtras(keyframes, mirror)
 	local warnings: { string } = {}
 
 	for _, entry in entries do
@@ -1441,9 +1582,19 @@ function AnimationConverter.Convert(source: KeyframeSequence, given: Options?): 
 				local read = recorded[index]
 				local mid = read.Mid[low + 1] + (read.Mid[high + 1] - read.Mid[low + 1]) * blend
 				local tip = read.End[low + 1] + (read.End[high + 1] - read.End[low + 1]) * blend
-				poses[limb.Upper] = { CFrame = if limb.Leg then spineTop * data.Local else data.Local, Weight = data.Weight }
+				local rotation = if limb.Leg then spineTop * data.Local else ClearHead(data.Local, mid, limb.Side, options.Clearance)
+				poses[limb.Upper] = { CFrame = rotation, Weight = data.Weight }
 				poses[limb.Lower] = { CFrame = CFrame.Angles(mid, 0, 0), Weight = data.Weight }
 				poses[limb.Tip] = { CFrame = CFrame.Angles(tip, 0, 0), Weight = data.Weight }
+			end
+		end
+	end
+
+	for _, entry in entries do
+		for _, extra in extras do
+			local value, weight = Sample(tracks[extra.Name], entry.Time)
+			if value then
+				entry.Poses[extra.Name] = { CFrame = if mirror then Reflect(value) else value, Weight = weight }
 			end
 		end
 	end
@@ -1487,6 +1638,11 @@ function AnimationConverter.Convert(source: KeyframeSequence, given: Options?): 
 		table.insert(order, limb.Tip)
 	end
 
+	for _, extra in extras do
+		table.insert(order, extra.Name)
+		parentOf[extra.Name] = extra.Parent
+	end
+
 	local poseCount = 0
 	for _, entry in kept do
 		local keyframe = Instance.new("Keyframe")
@@ -1505,8 +1661,8 @@ function AnimationConverter.Convert(source: KeyframeSequence, given: Options?): 
 		local made: { [string]: Pose } = {}
 		for _, name in order do
 			local data = entry.Poses[name]
-			if data then
-				local parentName = parentOf[name]
+			local parentName = parentOf[name]
+			if data and (parentName == nil or made[parentName]) then
 				made[name] = AddPose(if parentName then made[parentName] else keyframe, name, data.CFrame, data.Weight)
 				poseCount += 1
 			end
@@ -2112,6 +2268,7 @@ function R6ToR15.Build(parent, plugin, widget, pinned)
 	AddSlider("TipFollow", "Hands and feet follow", 0, 2, 0.05)
 	AddSlider("SpineSplit", "Spine split", 0, 1, 0.05)
 	AddSlider("RootScale", "Root scale", 0.5, 2, 0.05)
+	AddSlider("Clearance", "Head clearance", 0, 1.5, 0.05)
 	AddSlider("Simplify", "Simplify keys", 0, 1, 0.05)
 	AddToggle("ArmsOn", "Secondary motion on arms")
 	AddToggle("LegsOn", "Secondary motion on legs")
@@ -2311,7 +2468,7 @@ function R6ToR15.Build(parent, plugin, widget, pinned)
 		for _, instance in Selection:Get() do
 			if instance:IsA("KeyframeSequence") or instance:IsA("Animation") then
 				Add(instance, false)
-			else
+			elseif not (instance:IsA("Model") and instance:FindFirstChildOfClass("Humanoid")) then
 				for _, descendant in instance:GetDescendants() do
 					if descendant:IsA("KeyframeSequence") then
 						Add(descendant, true)
@@ -3258,10 +3415,39 @@ function Stage:SetGhost(on)
 	self:RebuildGhost()
 end
 
+function Stage:HoldDummy()
+	if self.DummyHeld or not self.Dummy then
+		return
+	end
+	self.DummyHeld = true
+	for _, descendant in self.Dummy:GetDescendants() do
+		if descendant:IsA("BasePart") then
+			descendant:SetAttribute("TaruWasAnchored", descendant.Anchored)
+			descendant.Anchored = true
+		end
+	end
+end
+
+local function ReleaseParts(model)
+	for _, descendant in model:GetDescendants() do
+		if descendant:IsA("BasePart") then
+			local was = descendant:GetAttribute("TaruWasAnchored")
+			if was ~= nil then
+				descendant.Anchored = was
+				descendant:SetAttribute("TaruWasAnchored", nil)
+			end
+		end
+	end
+end
+
 function Stage:RestoreDummy()
 	if self.DummyRig and self.DummyPosed then
 		self.DummyPosed = false
 		Rig.Reset(self.DummyRig)
+	end
+	if self.DummyHeld and self.Dummy then
+		self.DummyHeld = false
+		ReleaseParts(self.Dummy)
 	end
 end
 
@@ -3275,6 +3461,13 @@ function Stage:SetDummy(model)
 		local ok, built = pcall(Rig.Build, model)
 		if ok then
 			self.DummyRig = built
+			for _, descendant in model:GetDescendants() do
+				if descendant:IsA("BasePart") and descendant:GetAttribute("TaruWasAnchored") ~= nil then
+					Rig.Reset(built)
+					ReleaseParts(model)
+					break
+				end
+			end
 		end
 		self:LoadRig("Result", function()
 			return self:MakeBody()
@@ -3351,6 +3544,7 @@ function Stage:Step(dt)
 		Rig.Solve(self.GhostRig)
 	end
 	if self.PlayOnDummy and self.DummyRig then
+		self:HoldDummy()
 		Rig.Apply(self.DummyRig, self.Panes.Result.Tracks, self.Time)
 		Rig.Solve(self.DummyRig)
 		self.DummyPosed = true

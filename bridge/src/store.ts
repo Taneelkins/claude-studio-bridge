@@ -45,6 +45,8 @@ export interface Creator {
 
 export interface BridgeConfig {
   apiKey?: string;
+  /** Extra keys per owner ("group:123" / "user:456"), for when you work in several groups. */
+  keys?: Record<string, string>;
   /** Default owner for uploads when the linked place's owner can't be used. */
   creator?: Creator;
 }
@@ -53,6 +55,13 @@ export function loadConfig(): BridgeConfig {
   const cfg = readJson<BridgeConfig>("config.json", {});
   if (process.env.ROBLOX_API_KEY) cfg.apiKey = process.env.ROBLOX_API_KEY;
   return cfg;
+}
+
+/** The key for this owner if one was saved for it, otherwise the default key. */
+export function keyFor(creator?: Creator): string | undefined {
+  const cfg = loadConfig();
+  if (creator && cfg.keys?.[`${creator.type}:${creator.id}`]) return cfg.keys[`${creator.type}:${creator.id}`];
+  return cfg.apiKey;
 }
 
 // ---------- chat <-> studio bindings ----------

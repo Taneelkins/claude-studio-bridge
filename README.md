@@ -113,6 +113,9 @@ group-owned assets. Identical files are de-duplicated, and every upload is logge
    (EditableImage + `AssetService:CreateAssetAsync`, as the logged-in Studio account).
    `publish_model` also needs no key.
 
+Working in several groups? Save one key per owner: `node scripts/set-api-key.mjs --for group 12345`.
+Uploads for that group use it, everything else uses the default key. `--list` shows which owners have one.
+
 Every mutating call is wrapped in a single **undo step** (Ctrl/Cmd-Z reverts it).
 
 ## Export to Blender

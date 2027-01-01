@@ -214,6 +214,7 @@ function R6ToR15.Build(parent, plugin, widget, pinned)
 	AddSlider("TipFollow", "Hands and feet follow", 0, 2, 0.05)
 	AddSlider("SpineSplit", "Spine split", 0, 1, 0.05)
 	AddSlider("RootScale", "Root scale", 0.5, 2, 0.05)
+	AddSlider("Clearance", "Head clearance", 0, 1.5, 0.05)
 	AddSlider("Simplify", "Simplify keys", 0, 1, 0.05)
 	AddToggle("ArmsOn", "Secondary motion on arms")
 	AddToggle("LegsOn", "Secondary motion on legs")
@@ -413,7 +414,7 @@ function R6ToR15.Build(parent, plugin, widget, pinned)
 		for _, instance in Selection:Get() do
 			if instance:IsA("KeyframeSequence") or instance:IsA("Animation") then
 				Add(instance, false)
-			else
+			elseif not (instance:IsA("Model") and instance:FindFirstChildOfClass("Humanoid")) then
 				for _, descendant in instance:GetDescendants() do
 					if descendant:IsA("KeyframeSequence") then
 						Add(descendant, true)

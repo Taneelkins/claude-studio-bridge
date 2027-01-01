@@ -2,8 +2,10 @@
 // images, video). Stores the key in ~/.claude-studio-bridge/config.json with
 // owner-only permissions — never in the repo, never pasted into a chat.
 //
-//   node scripts/set-api-key.mjs            (prompts, input hidden)
-//   node scripts/set-api-key.mjs --clear    (removes the key)
+//   node scripts/set-api-key.mjs                      (default key, prompts, input hidden)
+//   node scripts/set-api-key.mjs --for group 12345    (extra key used only for that group, default untouched)
+//   node scripts/set-api-key.mjs --list               (which owners have a key, keys not shown)
+//   node scripts/set-api-key.mjs --clear [--for group 12345]
 //
 // Create the key at https://create.roblox.com/dashboard/credentials :
 //   API System: "Assets" -> Read + Write. Add your IP or 0.0.0.0/0 to the allowlist.
@@ -27,10 +29,35 @@ function save() {
   fs.chmodSync(file, 0o600);
 }
 
+// --for group 123 / --for user 456 / --for group:123
+const forAt = process.argv.indexOf("--for");
+let owner = null;
+if (forAt !== -1) {
+  const raw = process.argv.slice(forAt + 1, forAt + 3).join(" ");
+  const m = /^(user|group)[\s:]+(\d+)/i.exec(raw);
+  if (!m) {
+    console.log("Use --for group <id> or --for user <id>");
+    process.exit(1);
+  }
+  owner = `${m[1].toLowerCase()}:${m[2]}`;
+}
+
+if (process.argv.includes("--list")) {
+  console.log(`default key: ${cfg.apiKey ? "set" : "none"}`);
+  for (const k of Object.keys(cfg.keys || {})) console.log(`${k}: set`);
+  process.exit(0);
+}
+
 if (process.argv.includes("--clear")) {
-  delete cfg.apiKey;
-  save();
-  console.log(`Removed the API key from ${file}`);
+  if (owner) {
+    if (cfg.keys) delete cfg.keys[owner];
+    save();
+    console.log(`Removed the key for ${owner} from ${file}`);
+  } else {
+    delete cfg.apiKey;
+    save();
+    console.log(`Removed the default API key from ${file}`);
+  }
   process.exit(0);
 }
 
@@ -63,6 +90,14 @@ const probe = await fetch("https://apis.roblox.com/assets/v1/operations/00000000
 }).catch(() => undefined);
 if (probe && (probe.status === 401 || probe.status === 403)) {
   console.log(`Warning: Roblox rejected this key (HTTP ${probe.status}). Check it has the Assets API and your IP is allowed.`);
+}
+
+if (owner) {
+  cfg.keys = cfg.keys || {};
+  cfg.keys[owner] = key;
+  save();
+  console.log(`Saved a key for ${owner} to ${file} (readable only by you). The default key wasn't touched.`);
+  process.exit(0);
 }
 
 cfg.apiKey = key;

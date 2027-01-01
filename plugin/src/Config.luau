@@ -4,7 +4,7 @@
 -- IPs ("Request to private/reserved IP addresses is not allowed", 2026-12-21).
 
 return {
-	VERSION = "2.0.3",
+	VERSION = "2.0.4",
 	URL = "http://localhost:44755",
 	REQUEST_ENDPOINT = "/request",
 	RESPONSE_ENDPOINT = "/response",

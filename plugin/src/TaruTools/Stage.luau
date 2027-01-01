@@ -322,10 +322,39 @@ function Stage:SetGhost(on)
 	self:RebuildGhost()
 end
 
+function Stage:HoldDummy()
+	if self.DummyHeld or not self.Dummy then
+		return
+	end
+	self.DummyHeld = true
+	for _, descendant in self.Dummy:GetDescendants() do
+		if descendant:IsA("BasePart") then
+			descendant:SetAttribute("TaruWasAnchored", descendant.Anchored)
+			descendant.Anchored = true
+		end
+	end
+end
+
+local function ReleaseParts(model)
+	for _, descendant in model:GetDescendants() do
+		if descendant:IsA("BasePart") then
+			local was = descendant:GetAttribute("TaruWasAnchored")
+			if was ~= nil then
+				descendant.Anchored = was
+				descendant:SetAttribute("TaruWasAnchored", nil)
+			end
+		end
+	end
+end
+
 function Stage:RestoreDummy()
 	if self.DummyRig and self.DummyPosed then
 		self.DummyPosed = false
 		Rig.Reset(self.DummyRig)
+	end
+	if self.DummyHeld and self.Dummy then
+		self.DummyHeld = false
+		ReleaseParts(self.Dummy)
 	end
 end
 
@@ -339,6 +368,13 @@ function Stage:SetDummy(model)
 		local ok, built = pcall(Rig.Build, model)
 		if ok then
 			self.DummyRig = built
+			for _, descendant in model:GetDescendants() do
+				if descendant:IsA("BasePart") and descendant:GetAttribute("TaruWasAnchored") ~= nil then
+					Rig.Reset(built)
+					ReleaseParts(model)
+					break
+				end
+			end
 		end
 		self:LoadRig("Result", function()
 			return self:MakeBody()
@@ -415,6 +451,7 @@ function Stage:Step(dt)
 		Rig.Solve(self.GhostRig)
 	end
 	if self.PlayOnDummy and self.DummyRig then
+		self:HoldDummy()
 		Rig.Apply(self.DummyRig, self.Panes.Result.Tracks, self.Time)
 		Rig.Solve(self.DummyRig)
 		self.DummyPosed = true
